@@ -75,8 +75,8 @@ to check compatibility and assign a global id. Editing a comment or changing ind
 the subject version. Changing a field option changes the schema and, if compatible, creates a new version.
 
 A subject can opt into strict text matching. A comment edit then creates a new version with the same id. Fetching
-by subject and version returns the exact submitted text. Fetching by id returns the first text registered for that
-id.
+by subject and version returns the exact submitted text. Fetching by id returns the first submitted text for that
+id that the caller can read.
 
 ### The message framing
 
@@ -106,10 +106,11 @@ POST /subjects/orders-value/versions
 }
 ```
 
-In this example the response is `{"id":42}`. A consumer reading an order with that id fetches its writer schema with
-`GET /schemas/ids/42`, even after version 2 becomes the latest version under `orders-value`. Registering a schema is a
-management operation, so a producer that can only send messages cannot register one by itself. The reference section
-defines the exact permissions.
+In this example the response is `{"id":42}`. A consumer reading an order with that id fetches its writer schema
+with `GET /schemas/ids/42`, even after version 2 becomes the latest version under `orders-value`. Registering a
+schema is a management operation, so a producer that can only send messages cannot register one by itself. With
+auto-registration disabled, it can look up schemas already registered under the topic's subject and fetch their
+pinned imports.
 
 ### Compatibility rules and errors
 
@@ -127,9 +128,10 @@ A topic owner opts in by binding the topic to a subject. If any non-null value i
 carries an id outside that subject, Iggy rejects the whole batch. Soft-deleted versions still count. Kafka
 tombstones pass. The check covers the schema id. Payload validation belongs to a later phase.
 
-Binding a new subject creates it with inherited settings. It accepts non-null values once its first schema is
-registered. A binding applies to new writes. An owner can change or remove it, and Iggy acknowledges the change
-once every shard has applied it. A bound subject and its versions are protected from permanent deletion.
+Binding a topic to an existing subject requires permission to manage both. Binding it to a new subject creates the
+subject with inherited settings. It accepts non-null values once its first schema is registered. A binding applies
+to new writes. An owner can change or remove it, and Iggy acknowledges the change once every shard has applied it.
+A bound subject and its versions are protected from permanent deletion.
 
 ## Reference-level explanation
 
@@ -181,20 +183,20 @@ compatibility tests. The default `format` is supported. Other `format` values, s
 `version:-1`, GUID lookup, and the extended `guid`, `ts`, and response `deleted` fields are outside this release and
 return an explicit unsupported-request error where they affect a request.
 
-Absent, null, or empty `metadata` and `ruleSet` objects are accepted. A nonempty `ruleSet`, or a nonempty `metadata`
-object, returns HTTP 422 with error code 42201 because phase 1 cannot honor the associated behavior. Version records still
-reserve both fields for a later phase.
+Absent, null, or empty `metadata` and `ruleSet` objects are accepted. A nonempty `ruleSet`, or a nonempty
+`metadata` object, returns HTTP 422 with error code 42201 because the first release cannot honor the associated
+behavior. Version records still reserve both fields for a later phase.
 
 Missing subjects, versions, and schemas return HTTP 404 with codes 40401, 40402, and 40403 respectively. Invalid
 schemas return HTTP 422 with code 42201. An incompatible registration returns HTTP 409 with code 409. A compatibility
 test returns `{"is_compatible":false}` for that candidate and includes a `messages` array only with `verbose=true`.
 
 Other errors include 42203 for an invalid compatibility level, 42204 for an invalid mode, 42205 for a forbidden
-import, and 42206 for a reference or dependent conflict. Iggy-specific quota exhaustion uses 42207. Admission
-overload returns HTTP 429 and is retryable. Storage, timeout, forwarding, and exhausted-id-space failures use
-50001, 50002, 50003, and 50004 respectively. Codes 42207 and 50004 are Iggy extensions to the mirrored numbering.
-Every registry error body has `error_code` and `message`. Binary
-produce errors remain Iggy status codes with empty bodies.
+import, and 42206 for a reference or dependent conflict. Iggy-specific quota exhaustion uses 42207. A full
+registration queue returns HTTP 429 and is retryable. Storage, timeout, forwarding, and exhausted-id-space failures
+use 50001, 50002, 50003, and 50004 respectively. Codes 42207 and 50004 are Iggy extensions to the mirrored
+numbering. Every registry error body has `error_code` and `message`. Binary produce errors remain Iggy status codes
+with empty bodies.
 
 ### Delete behavior
 
@@ -234,9 +236,10 @@ Subject names can contain a slash. The Java Protobuf serializer 8.1.1 sends subj
 `common%2Fmoney.proto` in the path, and the router must treat it as one path parameter. With auto-registration disabled,
 the serializer still issues POST lookups that require read permission and cannot create a version.
 
-A cold deserializer requests the root schema by id with the subject in the query string. The response includes the
-reference list. For each import the client can fetch the pinned subject version with `deleted=true`, so replay can
-resolve a soft-deleted dependency. Iggy's own serializers use the same HTTP routes in the first release.
+A deserializer with an empty cache requests the root schema by id with the subject in the query string. The
+response includes the reference list. For each import the client can fetch the pinned subject version with
+`deleted=true`, so replay can resolve a soft-deleted dependency. Iggy's own serializers use the same HTTP routes in
+the first release.
 
 ### Schema identity and canonicalization
 
@@ -253,17 +256,16 @@ be identical after sorting. Two different pins for one `name` are rejected as am
 fingerprint even when the parent text is unchanged.
 
 Canonicalization versions are format-specific, such as `protobuf-v1` and `avro-v1`. An upgrade never recomputes a
-stored fingerprint under a new algorithm. Semantic lookup canonicalizes the candidate under every supported algorithm
-version and tries each corresponding fingerprint, newest first. Registration reuses an older matching global id when
-one exists and uses the newest algorithm only for a genuinely new schema. Changing the canonical form requires golden
-compatibility tests across the upgrade.
+stored fingerprint under a new algorithm. Semantic lookup canonicalizes the candidate under every supported
+algorithm version and tries each corresponding fingerprint, newest first. Registration reuses an older matching
+global id when one exists and uses the newest algorithm only for a genuinely new schema. Changing the canonical
+form requires tests that check existing ids across the upgrade.
 
 #### Semantic and strict matching
 
-Semantic matching is the registry default. Strict text matching requires a subject override of `normalize=false`
-through the mirrored subject configuration. A
-request with `normalize=true` selects semantic matching. An omitted or false request flag uses the subject setting.
-A change to that setting advances the subject revision.
+Semantic matching is the registry default. Strict text matching requires a subject override of `normalize=false` in
+the subject configuration. A request with `normalize=true` selects semantic matching. An omitted or false request
+flag uses the subject setting. A change to that setting advances the subject revision.
 
 Strict matching adds a byte comparison when looking up a subject version. Both modes use the same canonical
 identity and compatibility checks. An accepted change to an annotation creates a version in either mode.
@@ -328,19 +330,16 @@ do not participate. A failed check leaves the subject unchanged.
 One format interface covers parsing, canonicalization, fingerprinting, reference listing, and compatibility. The
 registry core handles subjects, versions, ids, configuration, and permissions once.
 
-Parsing and comparison run as cooperative tasks, not inside the replicated state-machine apply. They yield to shard 0's
-reactor at bounded work intervals, and only the final conditional store commit enters metadata replication. Dependency
-count, graph bytes, descriptor nodes, and compared versions all have hard limits under the quota rules below.
+The registry parses and compares schemas before submitting the metadata operation. These tasks yield to shard 0's
+reactor at bounded work intervals, and only the final conditional store commit enters metadata replication.
+Dependency count, graph bytes, descriptor nodes, and compared versions all have hard limits under the quota rules
+below.
 
 ### Key-value store assumptions
 
-The proposal assumes the key-value store the Iggy team is building for Iggy metadata. That store is the intended home
-for registry records. The two efforts proceed at the same time, so this section states what the registry needs from
-the store in one place. Those needs form a small generic interface. The registry codes against that interface rather
-than against a particular storage engine, and the store team can check each requirement as the store takes shape.
-Until the store is ready, a temporary implementation behind the same interface lets registry development and
-serializer testing proceed. That implementation is development scaffolding only. It does not ship as a second storage
-engine, and integrating the finished store means replacing the implementation behind the interface.
+The registry would use Iggy's proposed metadata key-value store. A temporary implementation of the same interface
+can support serializer and registration tests during development. The production registry depends on the store
+meeting the requirements below.
 
 | Operation | What the registry needs |
 | --- | --- |
@@ -348,28 +347,44 @@ engine, and integrating the finished store means replacing the implementation be
 | Scan a prefix | List subjects, versions, bindings, and reverse references in key order. |
 | Conditional write | Test a bounded set of revisions and publish all registration changes atomically. |
 | Durable commit | Match the failure durability of the topics whose messages carry registry ids. |
-| Commit position | Establish freshness before an unknown-id response. |
+| Commit position | Wait for the node to apply committed writes before reporting an unknown id. |
 | Bounded values | Store a 1 MiB schema text and account for it in memory and checkpoints. |
-| Shard access | Give each producing shard a local active-plus-soft-deleted id set for each bound subject. |
+| Shard access | Let each shard check ids from active and soft-deleted versions of the bound subject locally. |
 | Delete by key | Remove individual version and global records during hard deletion. |
 
-#### Revisions and atomic commits
+#### Commit and recovery
 
-Each subject has a revision advanced by registration, deletion, configuration change, mode change, and every binding
-change. The global configuration and id counter have their own revisions. Each referenced version has a revision, and
-each subject has a dependent-set revision advanced when a dependent is added or removed. Transactions test these
-bounded revision keys rather than every historical version used by a transitive comparison.
+On Iggy master at `41bab118e`, the metadata consensus group and each partition order their operations separately. A
+metadata checkpoint saves a snapshot at a committed operation. Iggy records the operation and snapshot checksum in
+the superblock before reclaiming the corresponding journal entries. Recovery restores the snapshot and replays
+subsequent committed operations. Partitions checkpoint independently, including when the write-ahead log reaches a
+size limit or a partition has been idle.
 
-A registration reads its inputs, parses and checks compatibility outside storage apply, then conditionally commits if
-all revisions are unchanged. A conflict reruns the check. A new global schema writes its global record, fingerprint
-lookup, id-counter update, and subject-version in one commit. An existing canonical schema reuses its global id. A retry
-that matches an active subject-version returns that version without advancing history.
+A producer can register a schema and append an order before the next metadata checkpoint. After a restart the order
+may already be in a partition segment. The registry must recover the acknowledged id and its pinned imports even if
+the registration was still in the journal. The partition offset cannot tell the registry which metadata operation
+to replay.
 
-Deletion tests the same subject, version, and dependent-set revisions. A soft delete keeps the outgoing references.
-Permanent deletion of a dependency and registration of a new dependent cannot both commit. Binding updates change the
-subject revision and the topic's binding revision in the same metadata commit. A store with a separate commit sequence
-must provide equivalent atomic coordination with topic metadata for this operation. An eventually consistent
-reverse-binding index is not sufficient.
+The proposal puts registry writes in the metadata consensus group. A change to a topic's binding and the
+corresponding change to the subject then commit together. If the store orders writes separately, the store owners
+need to show how both changes survive a crash together. A delayed list of bindings could let Iggy permanently
+delete a schema while a topic still uses it.
+
+#### Concurrent registration and deletion
+
+The registry checks compatibility before submitting the write. It records the revision of each subject,
+configuration and referenced version used in that check. A subject's revision changes with its history, settings,
+bindings or the list of versions that reference it. Checking the subject revision covers earlier versions used by a
+transitive comparison. If an input has changed by the time the write is applied, registration reads it again and
+repeats the check.
+
+The write checks the fingerprint lookup and id counter before publishing a new global record, subject version,
+references and counter update together. An existing canonical schema reuses its id. A retry matching an active
+version leaves the history unchanged.
+
+Deletion checks the same revisions. A soft-deleted order still references its pinned version of `Money`. Permanent
+deletion of that version and registration of an order referencing it cannot both succeed. Binding changes check the
+current subject and topic revisions, including whether the subject already exists.
 
 #### Id allocation and import
 
@@ -384,19 +399,20 @@ rejected with 42205. The same commit advances the id counter above the imported 
 subject or registry to `READWRITE` uses the same revision-checked write path. Bulk export and import tooling are
 separate work.
 
-#### Freshness before an unknown-id answer
+#### When a node can report an unknown schema id
 
 A producer can register over HTTP and immediately send on another connection. A consumer can also look up through a
-different node or user, so no per-connection metadata floor covers every case.
+different node or user. Iggy requests can specify `minimum_metadata_op`, the earliest metadata operation the node
+must have applied. A separate connection may have no record of the registration.
 
-If store writes share the metadata commit sequence, a miss causes the node to ask the metadata primary for its current
-position, wait until it applies that position, and check again. If the store has its own sequence, it must provide the
-equivalent current-position and wait operation. A timeout is retryable. This rule applies to registry reads and to
-opted-in produce.
+If store writes share the metadata commit sequence, a miss causes the node to ask the metadata primary for its
+current position, wait until it applies that position, and check again. If the store has its own sequence, it must
+provide the same way to find the last committed operation and wait for the node to apply it. A timeout is
+retryable. This rule applies to registry reads and to writes to bound topics.
 
-One produce batch collects all its missing ids and performs at most one freshness wait before rechecking them. A known
-id never waits. Binding updates are acknowledged only after all shards apply them, so an acknowledged rebind or unbind
-cannot be followed by a produce check using the previous binding.
+One produce batch collects all its missing ids and waits at most once for the node to catch up before rechecking
+them. A known id never waits. Binding updates are acknowledged only after all shards apply them, so an acknowledged
+rebind or unbind cannot be followed by a produce check using the previous binding.
 
 #### Resource limits and shard access
 
@@ -415,10 +431,10 @@ become configurable server defaults only after checkpoint and produce costs are 
 | Original plus canonical schema bytes | 256 MiB across the registry |
 | Concurrent registration tasks per node | 8, with a queue of 64 |
 
-A request above a per-request limit fails with 42201. A registry or subject quota failure uses 42207. An admission queue
-above its limit returns 429. Registration yields after each 64 KiB of input and each 64 compatibility comparisons, so
-the metadata pump can run between work items. The limits bound work without claiming a wall-clock deadline on every
-machine.
+A request above a per-request limit fails with 42201. A registry or subject quota failure uses 42207. A full
+registration queue returns 429. Registration yields after each 64 KiB of input and each 64 compatibility
+comparisons, so shard 0 can process other metadata operations. The limits bound work without claiming a wall-clock
+deadline on every machine.
 
 Metadata state is held in memory on every node and checkpointed. A thousand 10 KiB schemas add about ten megabytes
 before indexes, while ten thousand 100 KiB schemas add about a gigabyte. The byte quota includes original and canonical
@@ -436,10 +452,11 @@ An opted-in topic rejects the whole batch when any value fails framing or schema
 outside this proposal because it needs per-message outcomes and retry semantics that avoid duplicating accepted
 messages. A batch may contain different valid ids.
 
-The check runs after authorization and before encryption or replication. It validates every message and collects every
-error before rejecting the batch. The binary reply carries a new non-retryable `InvalidSchemaId` or `InvalidSchemaFrame`
-status as appropriate, and the server log names each offending message position and id without logging payload bytes.
-A freshness timeout uses a separate retryable error. After any rejection the partition end offset is unchanged.
+The check runs after authorization and before encryption or replication. It validates every message and collects
+every error before rejecting the batch. The binary reply carries a new non-retryable `InvalidSchemaId` or
+`InvalidSchemaFrame` status as appropriate, and the server log names each offending message position and id without
+logging payload bytes. A timeout waiting for metadata uses a separate retryable error. After any rejection the
+partition end offset is unchanged.
 
 #### Framing and gateway decision table
 
@@ -468,26 +485,33 @@ threat model. Topics without a binding never interpret these headers.
 
 ### Permissions
 
-The design uses existing `manage_streams`, `manage_topic`, and `poll_messages` authority rather than adding a parallel
-registry permission resource.
+Changing a subject's schemas, compatibility settings or mode requires `manage_topic` on every topic already bound
+to it. An existing subject with no bindings requires global `manage_streams`. Creating an unbound subject,
+including an import registered automatically by a serializer, also requires global `manage_streams`.
 
-Binding or unbinding a topic requires `manage_topic`. Registering, deleting, importing, or changing configuration for a
-bound subject requires `manage_topic` on every topic bound to that subject. Requiring every binding prevents one topic
-manager from changing another topic's contract. A producer using auto-registration therefore needs manage authority,
-not merely send authority.
+To bind or rebind a topic, the caller needs `manage_topic` on that topic and permission to manage the destination
+subject if it exists. Iggy checks the existing bindings before adding the new one. Otherwise a topic manager could
+gain control of an unbound subject simply by attaching a topic. Unbinding requires `manage_topic` on the topic. As
+with Iggy's other metadata writes, the server checks permissions when applying the operation, including after a
+concurrent change to permissions or bindings.
 
-An unbound subject is cluster-managed. Its writes require global `manage_streams`. This includes recursive registration
-of a new reference subject that has not been bound. Deployments that do not grant producers cluster-wide management
-must pre-register shared references, after which ordinary clients can resolve them through a readable parent.
+A caller with `poll_messages` on a bound topic or global `manage_streams` can read the subject and the pinned
+versions it imports, including soft-deleted history needed for replay.
 
-A subject is readable when the caller can poll at least one bound topic or has global `manage_streams`. A pinned
-dependency version is also readable when it is reachable through the reference graph of a readable root version,
-including soft-deleted history needed for replay. Direct writes to that dependency still require its own manage
-authority.
+A producer with only `send_messages` on a bound topic can look up a registered schema under that subject and fetch
+the schema and its pinned imports. Iggy uses the existing `Permissioner::append_messages` check. With
+`auto.register.schemas=false`, `POST /subjects/{subject}` looks up a schema. `POST /subjects/{subject}/versions`
+registers one and requires management permission. If an order pins version 3 of `payments-types`, the producer can
+look up or fetch version 3 through that order. This grant excludes other versions of `payments-types`, subject
+listings, changes to schemas and polling messages.
 
-For `GET /schemas/ids/{id}`, the registry authorizes the id if it occurs in at least one readable subject. A `subject`
-query restricts both authorization and the returned association to that subject. The response contains the global
-representative schema and its references, but it does not add subject-version pairs the caller cannot read.
+For lookups and fetches, the server checks the caller's permissions against the current bindings and follows the
+stored references. A shared id alone gives no access to another subject's versions.
+
+For `GET /schemas/ids/{id}`, the registry checks that the caller can fetch at least one version with that id. A
+`subject` query restricts both authorization and the returned association to that subject. The response contains
+the first submitted text among versions the caller may fetch within that scope, along with its references.
+Returning the first text globally could expose comments from a different team sharing the same id.
 `/schemas/ids/{id}/versions` returns only readable pairs and returns 40403 when none remain. Subject and version
 listings are filtered the same way.
 
@@ -500,9 +524,9 @@ registration requires read access to every pinned dependency through the rules a
 The first release stores and checks Protobuf and Avro, in that order. The first Iggy serializer abstraction lands in
 the Rust SDK with Protobuf and Avro implementations. Serializers for the other SDKs remain additive follow-up work.
 
-The external-client compatibility claim is limited to a checked matrix. Java 8.1.1 Protobuf and Avro serializers are
-the required initial cases. Python and .NET clients enter the claim only after their versions and equivalent round
-trips are pinned in the integration suite. No other client or GUID-header workflow is implied.
+The external-client compatibility claim is limited to a set of tested client versions. Java 8.1.1 Protobuf and Avro
+serializers are the required initial cases. Python and .NET clients enter the claim only after their versions and
+equivalent round trips are pinned in the integration suite. No other client or GUID-header workflow is implied.
 
 After the Protobuf and Avro compatibility tests pass, format work continues immediately with JSON Schema, then Thrift.
 Thrift extends the same operations with one additional schema type value.
@@ -515,14 +539,14 @@ version. The client retries the lookup when the registry is available.
 ### Validation and later record kinds
 
 A later phase can check payloads against field-level rules written inside schemas. Canonical forms retain unknown
-annotations, annotation-only changes version, and the format interface leaves room for a payload check beside
-compatibility. Client-side checks avoid decoding bytes but still pay traversal and rule-evaluation cost. Broker-side
-checking needs separate measurements and design.
+annotations, an annotation change creates a version, and the format interface leaves room for a payload check
+beside compatibility. Client-side checks avoid decoding bytes but still pay traversal and rule-evaluation cost.
+Broker-side checking needs separate measurements and design.
 
-Version records reserve `metadata` and `ruleSet` without accepting behavior that phase 1 cannot execute. Each stored
-record also names its kind, allowing later mapping and projection records to sit beside schemas without reinterpreting
-schema keys. Those later records need their own identity, compatibility, and permission designs. The reserved kind
-field does not presume them.
+Version records reserve `metadata` and `ruleSet` without accepting behavior that the first release cannot execute.
+Each stored record also names its kind, allowing later mapping and projection records to sit beside schemas without
+reinterpreting schema keys. Those later records need their own identity, compatibility, and permission designs. The
+reserved kind field does not presume them.
 
 Hard-deletion rules keep writer schemas available while a topic is bound. This preserves the descriptors needed by a
 future payload validator for current enforcement. Unbound historical data still requires the same operational care as
@@ -535,19 +559,15 @@ Editing compatibility from a screen waits until the API permission rules have sh
 
 ### Wire, storage, and SDK compatibility
 
-Topic segment, batch, message, and client wire formats do not change. The schema framing lives inside payloads, and an
-unbound topic behaves exactly as before. Registry records nevertheless change the replicated metadata storage format
-for the whole cluster.
+The schema id is part of the payload. The proposal preserves topic segments, batches and the message wire format.
+Whether existing clusters need a storage migration depends on the metadata journal and snapshot formats the
+key-value store adopts.
 
-The first release requires a coordinated, one-way storage migration. Operators stop every node on the previous release,
-back up the cluster, and start every node on the release containing the registry migration. Mixed old and new server
-binaries are not supported for this upgrade. Registry records join the replicated metadata that every node applies
-and checkpoints, so a node running the previous release has no way to apply or checkpoint them. Even empty registry
-state therefore has to appear on every node at once rather than arriving lazily on first use. The migration adds that
-empty state atomically. It does not inspect or rewrite topic messages. Rollback uses the pre-upgrade backup. An old
-binary cannot read the migrated state, and restoring the backup after new messages are accepted discards those
-messages as part of the documented restore procedure. Development on the temporary store implementation needs no
-such migration because it writes no registry records into Iggy metadata.
+If older nodes cannot apply the new operations or restore the new snapshots, the proposed first release uses a
+coordinated upgrade. Operators stop all nodes, back up the cluster and upgrade every node before resuming writes.
+Each node must be able to finish an interrupted migration on restart. Restoring the backup discards writes accepted
+after the backup. The store owners need to confirm whether an empty registry changes either format and whether
+mixed server versions are safe.
 
 All nine SDKs, Rust, Node.js/TypeScript, Go, C#, Java, Swift, Python, C++, and PHP, gain the topic option, registry
 error mappings, and retry classification. Python, C++, and PHP may wrap Rust implementations, but each exposes and
@@ -556,20 +576,20 @@ tests its own API. Serializers remain optional.
 ### Implementation order
 
 1. Add registry records, revisions, quotas, the format interface, and Protobuf against the generic store interface,
-   with a temporary implementation behind it. Include canonical-form golden tests.
-2. Add the HTTP protocol surface, permissions, import mode, deletion, and Avro. Run the Java compatibility matrix.
-   Once it passes, work on JSON Schema and Thrift can proceed alongside the remaining steps.
+   with a temporary implementation behind it. Include tests with expected canonical forms.
+2. Add the HTTP protocol surface, permissions, import mode, deletion, and Avro. Test both Java serializers.
+   Once both pass, work on JSON Schema and Thrift can proceed alongside the remaining steps.
 3. Add the Rust serializer abstraction and Protobuf and Avro serializers.
 4. Add topic binding and produce enforcement, then carry options, error mappings, and shared tests through all nine
    SDKs.
-5. Replace the temporary store implementation with the Iggy key-value store behind the same interface, including the
-   first storage migration. Additional serializers and web screens follow later.
+5. Replace the temporary store implementation with the Iggy key-value store behind the same interface, including any
+   required storage migration. Additional serializers and web screens follow later.
 
 ### Testing
 
-The Java 8.1.1 Protobuf and Avro cases register a schema, send a framed order through the Kafka gateway, and decode it
-with an empty consumer cache. A second run disables auto-registration and checks lookup of an existing schema. Simple
-schemas exercise auto-registration. Reference cases pre-register dependencies unless the test principal has the
+The Java 8.1.1 Protobuf and Avro cases register a schema, send a framed order through the Kafka gateway, and decode
+it with an empty consumer cache. A second run disables auto-registration and checks lookup of an existing schema.
+Simple schemas exercise auto-registration. Reference cases pre-register dependencies unless the test user has the
 cluster-wide authority required for new unbound subjects.
 
 Framing tests check the bytes for both `[0]` and `[1, 0]` and verify the decoded message type. Reordering the
@@ -582,15 +602,21 @@ type. Tests cover a non-default reference subject and both settings of `skip.kno
 dependencies in another order and must preserve the id.
 
 Protocol tests cover content types, encoded slashes, `normalize`, `deleted`, `permanent`, `verbose`, unsupported
-fields, every documented error shape, and base URLs containing the route prefix. Strict and semantic subjects register
-comment-distinct texts in both orders and verify global-id reuse plus exact subject-version text. Canonicalization
-goldens cover comments, import and option order, annotations, unknown options, message indexes, Avro defaults and
-logical types, and upgrades that introduce a new canonicalization version.
+fields, every documented error shape, and base URLs containing the route prefix. Strict and semantic subjects
+register comment-distinct texts in both orders and verify global-id reuse plus exact subject-version text.
+Canonicalization tests cover comments, import and option order, annotations, unknown options, message indexes, Avro
+defaults and logical types, and upgrades that introduce a new canonicalization version.
 
-Deletion tests cover last and shared global ids, subject configuration removal, version-number reuse, active and soft
-dependents, and bound-subject refusal. A cold reader must still resolve a soft-deleted order and its soft-deleted
-import after an attempted permanent deletion of the import. Permission tests use one id shared by readable and
-unreadable subjects and verify filtered lineage without leaking unauthorized pairs.
+Deletion tests cover last and shared global ids, subject configuration removal, version-number reuse, active and
+soft dependents, and bound-subject refusal. A reader with an empty cache must still resolve a soft-deleted order
+and its soft-deleted import after an attempted permanent deletion of the import. Permission tests use one id shared
+by readable and unreadable subjects and verify that listings omit unreadable subjects. A lookup by id must not
+return comments from a version the caller cannot read.
+
+Test a producer with only `send_messages` and auto-registration disabled. Start with an empty cache and fetch an
+order and its pinned imports. Registration, polling and lookup of an unrelated dependency version must fail. A
+topic manager must also be unable to bind an existing subject they cannot manage, even if another caller creates it
+between the initial check and the write.
 
 Produce tests cover mixed valid ids, lengths zero through four, exactly five bytes, bad magic, unknown ids, GUID
 headers, native writes with reserved headers, gateway null and empty values, plain and enveloped records, and malformed
@@ -599,9 +625,21 @@ and an acknowledged rebind takes effect on every shard.
 
 Store contract tests cover concurrent registration, normalization and compatibility changes, import races, deletion
 racing a dependent, crash recovery, and id exhaustion. The deterministic simulator covers revision conflicts, crash
-points, freshness waits, and binding publication. Real clusters cover HTTP clients, gateway envelopes, permissions,
-storage migration and restore, and produce latency. Benchmarks report local hits, a newly registered id on a lagging
-node, a genuinely unknown id, and checkpoint time at each quota boundary.
+points, waits for metadata, and changes to topic bindings. Real clusters cover HTTP clients, gateway envelopes,
+permissions, storage migration and restore, and produce latency. Benchmarks report local hits, a newly registered
+id on a lagging node, a genuinely unknown id, and checkpoint time at each quota boundary.
+
+Compare a metadata snapshot containing the schema bodies with one that references immutable bodies already
+persisted by the key-value store, if it supports that layout. Keep registration and binding changes in the same
+metadata sequence. In the second layout, the bodies must survive the same failures as the records that reference
+them and travel with backups and state transfer. The store must persist each body before publishing its id and keep
+it as long as a recoverable snapshot or journal entry needs it.
+
+For each layout, register a schema, append an order and restart before and after a metadata checkpoint. Interrupt a
+snapshot write and repeat with a change of primary and a lagging replica. A consumer with an empty cache must
+decode every acknowledged order with the original writer schema and imports. Measure checkpoint bytes and duration,
+recovery time, and 99th-percentile latency for metadata writes and appends on bound and unbound topics. Compare
+these with the same workload on an empty registry.
 
 ## Drawbacks
 
@@ -620,17 +658,15 @@ global id, so tooling that expects id lookup to return their exact submitted byt
 Protecting soft-deleted dependents adds a deletion constraint for clients. To permanently remove a shared type,
 an operator must first permanently remove every version that pins it, including soft-deleted history.
 
-A miss on an opted-in produce can add a metadata round trip and wait. Malformed ids can force that freshness check on
-every retry. Client caching reduces registry reads but not this produce-path cost.
+When a shard cannot find an id, the batch may wait for the node to catch up with the metadata primary. Repeated
+attempts to send a well-formed but unknown id can incur that cost each time.
 
-Every registry HTTP request lands on shard 0. Quotas and cooperative yielding bound work, but registration still
-competes with metadata for CPU and every schema body consumes memory and checkpoint space on every node.
+Registry HTTP requests compete with other metadata operations on shard 0. Storing schema bodies and original texts
+in every metadata snapshot increases memory use and checkpoint time. Iggy normally starts a background checkpoint
+when half the metadata journal has committed since the previous checkpoint. If the journal nearly fills, metadata
+writes can wait for a checkpoint.
 
-Recursive references and strict original texts increase storage beyond one body per canonical schema. The byte quota
-therefore limits the registry earlier than a design that stores only canonical forms.
-
-The first storage upgrade is coordinated and one-way. Deployments that require rolling upgrades or in-place rollback
-must wait for a later release compatibility design.
+If the key-value store requires a coordinated upgrade, operators need downtime and a backup they can restore.
 
 ## Rationale and alternatives
 
@@ -640,8 +676,8 @@ External options include Karapace backed by Kafka and Apicurio backed by a datab
 gateway would help Kafka-backed registries, but it would not provide a local produce check, Iggy permission mapping,
 or coordinated deletion rules.
 
-Embedding the registry makes those properties available and lets existing clients keep their serializers. The cost is
-new metadata state, parser maintenance, shard-0 work, and a storage migration, all recorded under drawbacks.
+Embedding the registry makes those properties available and lets existing clients keep their serializers. The cost
+is new metadata state, parser maintenance, shard-0 work, and a possible storage migration.
 
 ### Other decisions and their alternatives
 
@@ -650,10 +686,10 @@ new metadata state, parser maintenance, shard-0 work, and a storage migration, a
 | Mirror the subject protocol | An Iggy-only protocol | Existing serializers and registration scripts would need replacement before using Iggy. |
 | Carry the id in front of the payload | Carry it in an Iggy user header | The existing Kafka record value already carries the prefix and the gateway preserves it. |
 | Separate global canonical identity from version text | One body per subject or one body globally | The first duplicates global ids. The second cannot represent strict subjects. |
-| Resolve references from the registry | One flattened payload per registration | Flattening moves work onto every producer and loses shared-schema lineage. |
-| Keep registry data in the KV store | An internal compacted topic | Iggy has no compaction, and a private storage engine would duplicate metadata durability. |
+| Resolve references from the registry | One flattened payload per registration | Flattening moves work onto every producer and loses the record of which shared versions each schema uses. |
+| Keep registry data in the key-value store | An internal compacted topic | Iggy has no compaction, and a private storage engine would duplicate metadata durability. |
 | Block hard deletion while bound | Scan retained messages for ids | A full topic scan is unbounded work and still needs coordination with concurrent produce. |
-| Reject nonempty rules in phase 1 | Store and ignore them | Successful no-op rules would tell clients that governance or migration behavior exists when it does not. |
+| Reject nonempty rules in the first release | Store and ignore them | Successful no-op rules would tell clients that governance or migration behavior exists when it does not. |
 
 ### The impact of not doing this
 
@@ -697,14 +733,16 @@ work with that external service, but Iggy cannot enforce ids locally or tie sche
 
 ## Unresolved questions
 
-- Can the store owners confirm each part of the KV contract as the store lands: atomic revision checks, ordered scans, commit-position
-  waits, value storage, checkpoint cost, and local shard access?
+- Can the key-value store commit a subject change and a topic binding together, and let a lagging node wait for that commit?
+- Can each shard read the ids locally? What limits apply to a complete write, including schema text, descriptors and references?
+- Which snapshot layout meets the recovery and latency requirements? Do the journal or snapshot changes require a coordinated upgrade?
 - What measured registry sizes and produce latencies should replace the starting quota values, and should those
   defaults be global server settings or per-tenant limits when Iggy gains tenant accounting?
 - Should later Iggy-specific binary registry commands be added for SDK efficiency? They are not needed for the
   first-release HTTP compatibility target and would add work to every SDK.
 
-The deterministic simulator covers registration and deletion races, crash recovery, freshness waits, and binding
-publication. Real infrastructure covers serializer compatibility, HTTP behavior, gateway codecs, storage migration,
-permissions, and produce cost. Partial batch acceptance, payload validation, dead-letter handling, bulk migration
-tooling, additional naming strategies, and web screens remain outside this proposal and need their own designs.
+The deterministic simulator covers registration and deletion races, crash recovery, waits for metadata, and changes
+to topic bindings. Real infrastructure covers serializer compatibility, HTTP behavior, gateway codecs, storage
+migration, permissions, and produce cost. Partial batch acceptance, payload validation, dead-letter handling, bulk
+migration tooling, additional naming strategies, and web screens remain outside this proposal and need their own
+designs.
