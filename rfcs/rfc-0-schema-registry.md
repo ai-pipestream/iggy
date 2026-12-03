@@ -70,11 +70,13 @@ When the team adds `currency` with a default, the registry accepts the new schem
 to the registry, it gets a new id, say 43. Yesterday's orders still carry 42. Consumers can cache both schemas by id.
 Another subject that registers the same canonical schemas gets its own version history and uses the same global ids.
 
-Global id identity and subject-version identity are deliberately different. Every version also retains its submitted
-text. A subject in strict mode can therefore have two versions whose texts differ only by a comment while both versions
-share one canonical global id. A subject-version read returns the exact text submitted for that version. A read by
-global id returns the representative text stored with the global record, which is the first text registered for that
-id. Strict tooling that depends on the submitted bytes must read by subject and version.
+For Protobuf, Iggy resolves the pinned imports and compiles the schema into descriptors. It uses those descriptors
+to check compatibility and assign a global id. Editing a comment or changing indentation preserves both the id and
+the subject version. Changing a field option changes the schema and, if compatible, creates a new version.
+
+A subject can opt into strict text matching. A comment edit then creates a new version with the same id. Fetching
+by subject and version returns the exact submitted text. Fetching by id returns the first text registered for that
+id.
 
 ### The message framing
 
@@ -87,11 +89,10 @@ put a schema GUID in a Kafka header must select payload-prefix mode.
 | 1 to 4 | The schema id is a positive, signed 32-bit integer written big-endian. |
 | 5 onward | Protobuf message indexes, when applicable, followed by the encoded message. |
 
-A Protobuf file can declare several message types. The payload identifies one by an array of indexes through the
-nested message declarations. Both the array length and each index use Avro-style variable-length zigzag encoding. For
-example, indexes `[1,0]` encode as bytes `2,1,0`: length 1 becomes zigzag byte 2, and the two indexes become 1 and 0.
-The common array `[0]` is shortened to one zero byte instead of the ordinary `1,0` encoding. Avro payloads have no
-message-index array.
+Protobuf message indexes select a type by its position in the descriptor. The path `[1, 0]` selects the first
+nested message of the second top-level message. The length and indexes are `2, 1, 0`, which encode as the hex bytes
+`04 02 00` using zigzag varints. The path `[0]` has a shorthand encoding of `00`. Reordering message declarations
+can change what an index selects, so Iggy preserves their order. Avro has no message indexes.
 
 ### Registering and reading back
 
@@ -114,25 +115,19 @@ Each subject carries a compatibility rule. The default rule is `BACKWARD`, which
 must still read data written with the previous one. Subjects can choose another rule, and a global default covers
 subjects without an override. A failed registration stores nothing.
 
-Registry errors use HTTP status codes and a JSON body with `error_code` and `message`. An incompatible registration
-returns HTTP 409 with error code 409. An invalid schema returns HTTP 422 with error code 42201. A missing subject,
-version, or schema returns HTTP 404 with error code 40401, 40402, or 40403 respectively. The compatibility-test
-endpoint returns `{"is_compatible":false}` and adds a `messages` array only when the request uses `verbose=true`.
-Registration errors include the available format-specific incompatibility detail in their `message`.
+Suppose the team adds a required Avro `currency` field without a default. Yesterday's orders have no value for it.
+Under `BACKWARD`, registration returns HTTP 409 with an `error_code` and a `message` explaining the
+incompatibility. The team can test the change without registering it and request details with `verbose=true`.
 
 ### Enforcement is opt-in per topic
 
-The registry on its own never rejects a message. A topic opts in when its owner binds it to a subject. The server then
-checks that each non-null message value carries a known schema id associated with that subject, including an id whose
-version is soft-deleted. Topics that never opt in behave exactly as at present. Field-level payload validation belongs
-to a later phase.
+A topic owner opts in by binding the topic to a subject. If any non-null value in a batch lacks a valid prefix or
+carries an id outside that subject, Iggy rejects the whole batch. Soft-deleted versions still count. Kafka
+tombstones pass. The check covers the schema id. Payload validation belongs to a later phase.
 
-Binding to a subject that does not exist creates an empty subject with inherited configuration in the same commit. An
-empty subject accepts no non-null values until its first version registers. Binding can also be added to an existing
-topic, whose existing messages are not revalidated. An owner can unbind a topic or bind it to another subject, but the
-update is acknowledged only after every shard has installed the new binding. Producers using an id absent from the new
-subject fail after that point. Hard deletion is refused while any topic is bound to the affected subject, so an operator
-cannot remove a writer schema while enforcement still depends on it.
+Binding a new subject creates it with inherited settings. It accepts non-null values once its first schema is
+registered. A binding applies to new writes. An owner can change or remove it, and Iggy acknowledges the change
+once every shard has applied it. A bound subject and its versions are protected from permanent deletion.
 
 ## Reference-level explanation
 
@@ -188,11 +183,15 @@ Absent, null, or empty `metadata` and `ruleSet` objects are accepted. A nonempty
 object, returns HTTP 422 with error code 42201 because phase 1 cannot honor the associated behavior. Version records still
 reserve both fields for a later phase.
 
-In addition to the common 404, 409, and 422 errors shown in the guide, the implementation uses 42203 for an invalid
-compatibility level, 42204 for an invalid mode, 42205 for a forbidden import, and 42206 for a reference or dependent
-conflict. Iggy-specific quota exhaustion uses 42207. Admission overload returns HTTP 429 and is retryable. Storage,
-timeout, forwarding, and exhausted-id-space failures use 50001, 50002, 50003, and 50004 respectively. Every registry
-error body has `error_code` and `message`. Binary produce errors remain Iggy status codes with empty bodies.
+Missing subjects, versions, and schemas return HTTP 404 with codes 40401, 40402, and 40403 respectively. Invalid
+schemas return HTTP 422 with code 42201. An incompatible registration returns HTTP 409 with code 409. A compatibility
+test returns `{"is_compatible":false}` for that candidate and includes a `messages` array only with `verbose=true`.
+
+Other errors include 42203 for an invalid compatibility level, 42204 for an invalid mode, 42205 for a forbidden
+import, and 42206 for a reference or dependent conflict. Iggy-specific quota exhaustion uses 42207. Admission
+overload returns HTTP 429 and is retryable. Storage, timeout, forwarding, and exhausted-id-space failures use
+50001, 50002, 50003, and 50004 respectively. Every registry error body has `error_code` and `message`. Binary
+produce errors remain Iggy status codes with empty bodies.
 
 ### Delete behavior
 
@@ -258,24 +257,22 @@ compatibility tests across the upgrade.
 
 #### Semantic and strict matching
 
-The global and subject configuration accept a `normalize` boolean beside the compatibility rule. The default is true,
-which selects semantic matching. This is a deliberate divergence from the mirrored protocol's default and is recorded
-under drawbacks. Setting `normalize=false` on a subject selects strict matching for that subject.
+Semantic matching is the registry default. Strict text matching requires a subject override of `normalize=false`. A
+request with `normalize=true` selects semantic matching. An omitted or false request flag uses the subject setting.
+A change to that setting advances the subject revision.
 
-A request with `normalize=true` uses semantic matching for that request. An omitted flag or `normalize=false` inherits
-the subject or global setting. Strict matching compares the submitted schema bytes, schema type, and canonical resolved
-references when looking for an existing subject-version. Semantic matching uses the fingerprint. Configuration changes
-advance the subject revision checked by registration.
-
-Annotation-only changes create a new version under semantic matching. Canonicalization retains known and unknown
-annotations, options, and extension properties. Strict matching creates a new version for any byte change.
+Strict matching adds a byte comparison when looking up a subject version. Both modes use the same canonical
+identity and compatibility checks. An accepted change to an annotation creates a version in either mode.
 
 #### Protobuf canonical form
 
-The Protobuf handler compiles the root text with its resolved reference graph into a `FileDescriptorProto` graph. It
-removes `SourceCodeInfo`, clears the synthetic root filename, and retains dependency filenames because imports use
-them. Dependencies are sorted and the `public_dependency` and `weak_dependency` indexes are remapped. Option fields are
-serialized deterministically by field number, while repeated option values retain their order.
+The Protobuf handler compiles the root and its pinned imports into a graph of `FileDescriptorProto` records.
+Compatibility compares the resolved descriptors under the subject's rule. Global identity uses the canonical
+descriptor graph and the pins. A different fingerprint alone says nothing about whether the change is compatible.
+
+Canonicalization removes `SourceCodeInfo` and clears the synthetic root filename. It keeps import names, sorts
+dependencies, and remaps the `public_dependency` and `weak_dependency` indexes. Option fields are serialized
+deterministically by field number. Repeated option values retain their order.
 
 Message, nested-message, field, oneof, enum-value, and extension declaration order remains unchanged. In particular,
 top-level and nested message order cannot be normalized away because wire message indexes depend on it. Syntax,
@@ -561,6 +558,10 @@ The Java 8.1.1 Protobuf and Avro cases register a schema, send a framed order th
 with an empty consumer cache. A second run disables auto-registration and checks lookup of an existing schema. Simple
 schemas exercise auto-registration. Reference cases pre-register dependencies unless the test principal has the
 cluster-wide authority required for new unbound subjects.
+
+Framing tests check the bytes for both `[0]` and `[1, 0]` and verify the decoded message type. Reordering the
+top-level messages must give the reordered schema a distinct id if accepted. Old records must still decode to
+their original types.
 
 The Protobuf round trip includes a separately registered import. After a dependency gains a new version, a fresh
 consumer must still decode using the pinned version. Registration must fail when the pin exists but lacks the imported
