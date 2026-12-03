@@ -334,10 +334,13 @@ count, graph bytes, descriptor nodes, and compared versions all have hard limits
 
 ### Key-value store assumptions
 
-The proposal assumes the generic key-value store the maintainers are designing for Iggy metadata. While that work
-proceeds, a proof of concept can run against a temporary external store, such as an external database, that satisfies
-this contract. That store is scaffolding for development and serializer testing. It does not ship as a second storage
-engine, and no registry data needs to survive the move to the integrated store.
+The proposal assumes the key-value store the Iggy team is building for Iggy metadata. That store is the intended home
+for registry records. The two efforts proceed at the same time, so this section states what the registry needs from
+the store in one place. Those needs form a small generic interface. The registry codes against that interface rather
+than against a particular storage engine, and the store team can check each requirement as the store takes shape.
+Until the store is ready, a temporary implementation behind the same interface lets registry development and
+serializer testing proceed. That implementation is development scaffolding only. It does not ship as a second storage
+engine, and integrating the finished store means replacing the implementation behind the interface.
 
 | Operation | What the registry needs |
 | --- | --- |
@@ -543,7 +546,7 @@ and checkpoints, so a node running the previous release has no way to apply or c
 state therefore has to appear on every node at once rather than arriving lazily on first use. The migration adds that
 empty state atomically. It does not inspect or rewrite topic messages. Rollback uses the pre-upgrade backup. An old
 binary cannot read the migrated state, and restoring the backup after new messages are accepted discards those
-messages as part of the documented restore procedure. A proof of concept on the temporary external store needs no
+messages as part of the documented restore procedure. Development on the temporary store implementation needs no
 such migration because it writes no registry records into Iggy metadata.
 
 All nine SDKs, Rust, Node.js/TypeScript, Go, C#, Java, Swift, Python, C++, and PHP, gain the topic option, registry
@@ -552,15 +555,15 @@ tests its own API. Serializers remain optional.
 
 ### Implementation order
 
-1. Add registry records, revisions, quotas, the format interface, and Protobuf against the assumed KV API and a
-   temporary external store. Include canonical-form golden tests.
+1. Add registry records, revisions, quotas, the format interface, and Protobuf against the generic store interface,
+   with a temporary implementation behind it. Include canonical-form golden tests.
 2. Add the HTTP protocol surface, permissions, import mode, deletion, and Avro. Run the Java compatibility matrix.
    Once it passes, work on JSON Schema and Thrift can proceed alongside the remaining steps.
 3. Add the Rust serializer abstraction and Protobuf and Avro serializers.
 4. Add topic binding and produce enforcement, then carry options, error mappings, and shared tests through all nine
    SDKs.
-5. Replace the temporary external store with the integrated KV store when that interface lands, including the first
-   storage migration, and remove the external dependency. Additional serializers and web screens follow later.
+5. Replace the temporary store implementation with the Iggy key-value store behind the same interface, including the
+   first storage migration. Additional serializers and web screens follow later.
 
 ### Testing
 
@@ -694,7 +697,7 @@ work with that external service, but Iggy cannot enforce ids locally or tie sche
 
 ## Unresolved questions
 
-- Which parts of the KV contract can the store owners confirm: atomic revision checks, ordered scans, commit-position
+- Can the store owners confirm each part of the KV contract as the store lands: atomic revision checks, ordered scans, commit-position
   waits, value storage, checkpoint cost, and local shard access?
 - What measured registry sizes and produce latencies should replace the starting quota values, and should those
   defaults be global server settings or per-tenant limits when Iggy gains tenant accounting?
