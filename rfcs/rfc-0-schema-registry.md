@@ -10,16 +10,17 @@ This proposal adds a schema registry to the Iggy server. Producers register Prot
 and the registry checks each new version against that subject's compatibility rule. Existing serializers can use a
 defined Confluent-compatible subject and version API on Iggy's HTTP listener and write the schema id into the message
 payload. Consumers use that id to retrieve the writer schema. A topic owner can bind a topic to a subject so Iggy
-checks the schema ids in each batch before appending it. JSON Schema and Thrift follow through the same format
-interface after Protobuf and Avro pass the compatibility tests.
+checks the schema ids in each batch before appending it. Work on JSON Schema and Thrift begins immediately after
+Protobuf and Avro pass the compatibility tests.
 
 ## Motivation
 
-[apache/iggy#2207](https://github.com/apache/iggy/issues/2207) asks for schema registration, lookup, deletion,
-compatibility operations, and the Confluent wire format. The immediate user problem is migration of existing Kafka
-applications to Iggy without replacing their serializers. A Java producer that already registers `orders-value` and
-writes a numeric schema id should be able to change its registry and broker endpoints, produce through Iggy's Kafka
-gateway, and leave an existing consumer able to decode both old and new records.
+Kafka applications using registries such as Redpanda and Apicurio can keep the serializers they use with Confluent
+Schema Registry. The shared conventions let teams serialize and read each other's events consistently. Iggy proposes
+to support the same [registry API][registry-api] and [schema id wire format][wire-format].
+
+A Java producer that registers `orders-value` could use Iggy's registry and Kafka gateway. To replay existing records,
+the operator first imports the writer schemas and their dependencies, preserving the original ids and pinned versions.
 
 Replay makes registry durability part of the broker's data contract. A team replaying a year of orders needs the writer
 schema for every retained id, not just the latest schema for the topic. A second team sharing `Money` between order and
@@ -27,15 +28,17 @@ invoice Protobuf messages needs to register that definition once and pin the ver
 external registry can provide both capabilities, but its backup, permissions, availability, and deletion policy then
 have to be coordinated separately with Iggy's retained messages.
 
-The gateway is not a sufficient storage backend for every external registry. Apicurio Registry 3 in Kafka-backed mode
-expects a compacted topic, which the gateway does not provide. Karapace and Apicurio with a supported database avoid
-that limitation and remain reasonable choices for deployments that only need registration and lookup. They do not give
-Iggy a local schema-id check on the produce path or one lifecycle for schemas, topic permissions, and retained data.
-The embedded registry targets operators who need those properties and who already run Confluent-compatible clients.
+Running Apicurio Registry 3 in Kafka-backed mode requires a compacted topic, which Iggy's gateway does not provide. An
+embedded registry also lets Iggy check schema ids locally before appending a batch.
 
-The first release targets registries with thousands of subjects and schemas whose bodies fit within explicit memory
-and checkpoint budgets. It does not claim that every Iggy deployment needs a registry or that an embedded registry is
-always simpler than an external service.
+This RFC assumes familiarity with Iggy, producers, consumers, and topics. Readers new to schema registries can start
+with the [IBM overview][ibm], [Conduktor guide][conduktor], or [Confluent course][course].
+
+[registry-api]: https://docs.confluent.io/platform/current/schema-registry/develop/api.html
+[wire-format]: https://docs.confluent.io/platform/current/schema-registry/fundamentals/serdes-develop/index.html#wire-format
+[ibm]: https://www.ibm.com/think/topics/schema-registry
+[conduktor]: https://www.conduktor.io/glossary/schema-registry-and-schema-management
+[course]: https://developer.confluent.io/courses/schema-registry/manage-schemas/
 
 ## Guide-level explanation
 
@@ -200,13 +203,14 @@ the same global id, and soft-deleted versions continue to count toward the next 
 
 Deleting a whole subject soft-deletes every version and removes its compatibility and normalization overrides. A later
 registration inherits the global configuration unless a new override is created. Active dependents block deletion of a
-referenced version with HTTP 422 and error code 42206. Soft-deleted dependents do not block, but their pinned reads
-remain available until they are hard-deleted.
+referenced version with HTTP 422 and error code 42206. A soft-deleted order still needs its pinned version of `Money`
+for replay. Iggy therefore proposes to allow soft deletion of that dependency but to refuse permanent deletion until
+the last dependent version has been permanently removed.
 
-Hard deletion requires a preceding soft delete and a numeric version, not `latest`. It is refused while the version has
-an active dependent or while any topic is bound to its subject. The latter rule is conservative because scanning all
-retained messages for an id is not a registry metadata operation. Unbinding is therefore an administrative assertion
-that later deletion may make old messages undecodable.
+Hard deletion requires a preceding soft delete and a numeric version, not `latest`. It is refused while the version
+has an active or soft-deleted dependent or while any topic is bound to its subject. The latter rule is conservative
+because scanning all retained messages for an id is not a registry metadata operation. Unbinding is therefore an
+administrative assertion that later deletion may make old messages undecodable.
 
 Hard deletion removes the subject-version and its submitted text. If another active or soft-deleted subject-version
 uses the global id, the global record remains. Removing the last use removes the global record, and a later
@@ -355,10 +359,11 @@ all revisions are unchanged. A conflict reruns the check. A new global schema wr
 lookup, id-counter update, and subject-version in one commit. An existing canonical schema reuses its global id. A retry
 that matches an active subject-version returns that version without advancing history.
 
-Deletion tests the same subject, version, and dependent-set revisions. Registration of a dependent and deletion of its
-dependency therefore cannot both succeed. Binding updates change the subject revision and the topic's binding revision
-in the same metadata commit. A store with a separate commit sequence must provide equivalent atomic coordination with
-topic metadata for this operation. An eventually consistent reverse-binding index is not sufficient.
+Deletion tests the same subject, version, and dependent-set revisions. A soft delete keeps the outgoing references.
+Permanent deletion of a dependency and registration of a new dependent cannot both commit. Binding updates change the
+subject revision and the topic's binding revision in the same metadata commit. A store with a separate commit sequence
+must provide equivalent atomic coordination with topic metadata for this operation. An eventually consistent
+reverse-binding index is not sufficient.
 
 #### Id allocation and import
 
@@ -493,8 +498,13 @@ The external-client compatibility claim is limited to a checked matrix. Java 8.1
 the required initial cases. Python and .NET clients enter the claim only after their versions and equivalent round
 trips are pinned in the integration suite. No other client or GUID-header workflow is implied.
 
-JSON Schema follows the first release. Thrift lands last and extends the same operations with one additional schema
-type value. Existing clients never request that value.
+After the Protobuf and Avro compatibility tests pass, format work continues immediately with JSON Schema, then Thrift.
+Thrift extends the same operations with one additional schema type value.
+
+A brief registry outage need not interrupt a consumer that has already resolved the writer schema. The Iggy client
+can reuse the descriptor and pinned imports cached for that registry and id. A loaded Protobuf class is usable when
+the client has verified that association. For an unfamiliar id, the class name alone cannot identify the writer
+version. The client retries the lookup when the registry is available.
 
 ### Validation and later record kinds
 
@@ -539,11 +549,11 @@ tests its own API. Serializers remain optional.
 1. Add registry records, revisions, quotas, the format interface, and Protobuf against the assumed KV API and temporary
    store. Include canonical-form golden tests and the first storage migration.
 2. Add the HTTP protocol surface, permissions, import mode, deletion, and Avro. Run the Java compatibility matrix.
+   Once it passes, work on JSON Schema and Thrift can proceed alongside the remaining steps.
 3. Add the Rust serializer abstraction and Protobuf and Avro serializers.
 4. Add topic binding and produce enforcement, then carry options, error mappings, and shared tests through all nine
    SDKs.
-5. Replace the temporary store when the real KV interface lands. JSON Schema, Thrift, additional serializers, and web
-   screens are later phases.
+5. Replace the temporary store when the real KV interface lands. Additional serializers and web screens follow later.
 
 ### Testing
 
@@ -564,8 +574,9 @@ goldens cover comments, import and option order, annotations, unknown options, m
 logical types, and upgrades that introduce a new canonicalization version.
 
 Deletion tests cover last and shared global ids, subject configuration removal, version-number reuse, active and soft
-dependents, and bound-subject refusal. Permission tests use one id shared by readable and unreadable subjects and
-verify filtered lineage without leaking unauthorized pairs.
+dependents, and bound-subject refusal. A cold reader must still resolve a soft-deleted order and its soft-deleted
+import after an attempted permanent deletion of the import. Permission tests use one id shared by readable and
+unreadable subjects and verify filtered lineage without leaking unauthorized pairs.
 
 Produce tests cover mixed valid ids, lengths zero through four, exactly five bytes, bad magic, unknown ids, GUID
 headers, native writes with reserved headers, gateway null and empty values, plain and enveloped records, and malformed
@@ -592,6 +603,9 @@ Mirroring an existing protocol means living with soft deletes, numeric errors, s
 behavior. Semantic matching by default is a deliberate divergence. Strict subjects can retain several texts for one
 global id, so tooling that expects id lookup to return their exact submitted bytes must use subject-version reads.
 
+Protecting soft-deleted dependents adds a deletion constraint for clients. To permanently remove a shared type,
+an operator must first permanently remove every version that pins it, including soft-deleted history.
+
 A miss on an opted-in produce can add a metadata round trip and wait. Malformed ids can force that freshness check on
 every retry. Client caching reduces registry reads but not this produce-path cost.
 
@@ -608,10 +622,9 @@ must wait for a later release compatibility design.
 
 ### Why host the registry inside Iggy
 
-A separate Karapace or Apicurio service with a supported database is simpler for registration and lookup alone. It
-remains the better choice when an operator does not need broker enforcement or shared lifecycle. Adding log compaction
-to the gateway would help Kafka-backed registries, but it would not provide a local produce check, Iggy permission
-mapping, or coordinated deletion rules.
+External options include Karapace backed by Kafka and Apicurio backed by a database. Adding log compaction to the
+gateway would help Kafka-backed registries, but it would not provide a local produce check, Iggy permission mapping,
+or coordinated deletion rules.
 
 Embedding the registry makes those properties available and lets existing clients keep their serializers. The cost is
 new metadata state, parser maintenance, shard-0 work, and a storage migration, all recorded under drawbacks.
