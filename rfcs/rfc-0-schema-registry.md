@@ -107,7 +107,9 @@ POST /subjects/orders-value/versions
 ```
 
 In this example the response is `{"id":42}`. A consumer reading an order with that id fetches its writer schema with
-`GET /schemas/ids/42`, even after version 2 becomes the latest version under `orders-value`.
+`GET /schemas/ids/42`, even after version 2 becomes the latest version under `orders-value`. Registering a schema is a
+management operation, so a producer that can only send messages cannot register one by itself. The reference section
+defines the exact permissions.
 
 ### Compatibility rules and errors
 
@@ -190,7 +192,8 @@ test returns `{"is_compatible":false}` for that candidate and includes a `messag
 Other errors include 42203 for an invalid compatibility level, 42204 for an invalid mode, 42205 for a forbidden
 import, and 42206 for a reference or dependent conflict. Iggy-specific quota exhaustion uses 42207. Admission
 overload returns HTTP 429 and is retryable. Storage, timeout, forwarding, and exhausted-id-space failures use
-50001, 50002, 50003, and 50004 respectively. Every registry error body has `error_code` and `message`. Binary
+50001, 50002, 50003, and 50004 respectively. Codes 42207 and 50004 are Iggy extensions to the mirrored numbering.
+Every registry error body has `error_code` and `message`. Binary
 produce errors remain Iggy status codes with empty bodies.
 
 ### Delete behavior
@@ -257,7 +260,8 @@ compatibility tests across the upgrade.
 
 #### Semantic and strict matching
 
-Semantic matching is the registry default. Strict text matching requires a subject override of `normalize=false`. A
+Semantic matching is the registry default. Strict text matching requires a subject override of `normalize=false`
+through the mirrored subject configuration. A
 request with `normalize=true` selects semantic matching. An omitted or false request flag uses the subject setting.
 A change to that setting advances the subject revision.
 
@@ -330,8 +334,10 @@ count, graph bytes, descriptor nodes, and compared versions all have hard limits
 
 ### Key-value store assumptions
 
-The proposal assumes the generic key-value store the maintainers are designing for Iggy metadata. A temporary store can
-exercise this contract in tests while that work proceeds.
+The proposal assumes the generic key-value store the maintainers are designing for Iggy metadata. While that work
+proceeds, a proof of concept can run against a temporary external store, such as an external database, that satisfies
+this contract. That store is scaffolding for development and serializer testing. It does not ship as a second storage
+engine, and no registry data needs to survive the move to the integrated store.
 
 | Operation | What the registry needs |
 | --- | --- |
@@ -391,10 +397,10 @@ cannot be followed by a produce check using the previous binding.
 
 #### Resource limits and shard access
 
-Initial server defaults are deliberately conservative and configurable only after measuring checkpoint and produce
-costs.
+The values below are starting points for measurement, not settled defaults. They are deliberately conservative and
+become configurable server defaults only after checkpoint and produce costs are measured.
 
-| Limit | Initial default |
+| Limit | Starting point for measurement |
 | --- | --- |
 | Submitted schema text | 1 MiB per root schema |
 | Resolved references | 256 distinct versions and 16 MiB of schema text per graph |
@@ -532,10 +538,13 @@ for the whole cluster.
 
 The first release requires a coordinated, one-way storage migration. Operators stop every node on the previous release,
 back up the cluster, and start every node on the release containing the registry migration. Mixed old and new server
-binaries are not supported for this upgrade. The migration adds empty registry state atomically. It does not inspect or
-rewrite topic messages. Rollback uses the pre-upgrade backup. An old binary cannot read the migrated state, and
-restoring the backup after new messages are accepted discards those messages as part of the documented restore
-procedure.
+binaries are not supported for this upgrade. Registry records join the replicated metadata that every node applies
+and checkpoints, so a node running the previous release has no way to apply or checkpoint them. Even empty registry
+state therefore has to appear on every node at once rather than arriving lazily on first use. The migration adds that
+empty state atomically. It does not inspect or rewrite topic messages. Rollback uses the pre-upgrade backup. An old
+binary cannot read the migrated state, and restoring the backup after new messages are accepted discards those
+messages as part of the documented restore procedure. A proof of concept on the temporary external store needs no
+such migration because it writes no registry records into Iggy metadata.
 
 All nine SDKs, Rust, Node.js/TypeScript, Go, C#, Java, Swift, Python, C++, and PHP, gain the topic option, registry
 error mappings, and retry classification. Python, C++, and PHP may wrap Rust implementations, but each exposes and
@@ -543,14 +552,15 @@ tests its own API. Serializers remain optional.
 
 ### Implementation order
 
-1. Add registry records, revisions, quotas, the format interface, and Protobuf against the assumed KV API and temporary
-   store. Include canonical-form golden tests and the first storage migration.
+1. Add registry records, revisions, quotas, the format interface, and Protobuf against the assumed KV API and a
+   temporary external store. Include canonical-form golden tests.
 2. Add the HTTP protocol surface, permissions, import mode, deletion, and Avro. Run the Java compatibility matrix.
    Once it passes, work on JSON Schema and Thrift can proceed alongside the remaining steps.
 3. Add the Rust serializer abstraction and Protobuf and Avro serializers.
 4. Add topic binding and produce enforcement, then carry options, error mappings, and shared tests through all nine
    SDKs.
-5. Replace the temporary store when the real KV interface lands. Additional serializers and web screens follow later.
+5. Replace the temporary external store with the integrated KV store when that interface lands, including the first
+   storage migration, and remove the external dependency. Additional serializers and web screens follow later.
 
 ### Testing
 
@@ -686,7 +696,7 @@ work with that external service, but Iggy cannot enforce ids locally or tie sche
 
 - Which parts of the KV contract can the store owners confirm: atomic revision checks, ordered scans, commit-position
   waits, value storage, checkpoint cost, and local shard access?
-- What measured registry sizes and produce latencies should replace the initial quota defaults, and should those
+- What measured registry sizes and produce latencies should replace the starting quota values, and should those
   defaults be global server settings or per-tenant limits when Iggy gains tenant accounting?
 - Should later Iggy-specific binary registry commands be added for SDK efficiency? They are not needed for the
   first-release HTTP compatibility target and would add work to every SDK.
