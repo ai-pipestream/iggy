@@ -78,10 +78,10 @@ id. Strict tooling that depends on the submitted bytes must read by subject and 
 The first release supports the Confluent format that puts the numeric schema id in the payload. Clients configured to
 put a schema GUID in a Kafka header must select payload-prefix mode.
 
-| Bytes    | Meaning |
-| -------- | ------- |
-| 0        | Zero marks the framing version. |
-| 1 to 4   | The schema id is a positive, signed 32-bit integer written big-endian. |
+| Bytes | Meaning |
+| --- | --- |
+| 0 | Zero marks the framing version. |
+| 1 to 4 | The schema id is a positive, signed 32-bit integer written big-endian. |
 | 5 onward | Protobuf message indexes, when applicable, followed by the encoded message. |
 
 A Protobuf file can declare several message types. The payload identifies one by an array of indexes through the
@@ -647,7 +647,7 @@ work with that external service, but Iggy cannot enforce ids locally or tie sche
   [Redpanda Schema Registry](https://docs.redpanda.com/streaming/current/manage/schema-reg/schema-reg-overview/)
 - Karapace implements the same protocol as a standalone Apache-2.0 service and is the simplest external alternative
   when broker integration is unnecessary.
-- The AWS Glue Java SerDe illustrates the cost of unresolved Protobuf imports. Versions 1.1.25 and 3.0.1 emit an import
+- The AWS Glue Java serializer illustrates the cost of unresolved Protobuf imports. Versions 1.1.25 and 3.0.1 emit an import
   in schema text without a registered version pin, and their reader cannot resolve a team's separate `money.proto`.
   Iggy follows Confluent-style name, subject, and version references instead.
   [Glue 1.1.25](https://repo.maven.apache.org/maven2/software/amazon/glue/schema-registry-serde/1.1.25/),
