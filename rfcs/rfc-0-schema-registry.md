@@ -611,6 +611,9 @@ tests its own API. Serializers remain optional.
 
 ### Testing
 
+No standard public data set is known for testing serializers against this protocol. The test suite therefore builds
+its own corpus of schemas and encoded messages, varied across formats and chosen to include edge cases.
+
 The Java 8.1.1 Protobuf and Avro cases register a schema, send a framed order through the Kafka gateway, and decode
 it with an empty consumer cache. A second run disables auto-registration and checks lookup of an existing schema.
 Simple schemas exercise auto-registration. Reference cases pre-register dependencies unless the test user has the
