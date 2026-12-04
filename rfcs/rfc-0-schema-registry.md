@@ -15,12 +15,19 @@ Protobuf and Avro pass the compatibility tests.
 
 ## Motivation
 
-Kafka applications using registries such as Redpanda and Apicurio can keep the serializers they use with Confluent
-Schema Registry. The shared conventions let teams serialize and read each other's events consistently. Iggy proposes
-to support the same [registry API][registry-api] and [schema id wire format][wire-format].
+Iggy stores a message payload as bytes and never looks inside it. A producer and a consumer that exchange Protobuf or
+Avro messages therefore have to agree on the schema somewhere else. Teams pass schema files around out of band or run
+a separate registry beside Iggy, and nothing on the broker notices when a producer starts writing a schema that its
+consumers cannot read.
 
-A Java producer that registers `orders-value` could use Iggy's registry and Kafka gateway. To replay existing records,
-the operator first imports the writer schemas and their dependencies, preserving the original ids and pinned versions.
+Kafka users already share a convention for this problem. Applications using registries such as Redpanda and Apicurio
+can keep the serializers they use with Confluent Schema Registry. The shared conventions let teams serialize and read
+each other's events consistently. This RFC proposes that Iggy support the same [registry API][registry-api] and
+[schema id wire format][wire-format].
+
+A Java producer that registers `orders-value` could then keep its serializer and use Iggy's registry and Kafka
+gateway. To replay existing records, the operator first imports the writer schemas and their dependencies, preserving
+the original ids and pinned versions.
 
 Replay makes registry durability part of the broker's data contract. A team replaying a year of orders needs the writer
 schema for every retained id, not just the latest schema for the topic. A second team sharing `Money` between order and
@@ -28,8 +35,11 @@ invoice Protobuf messages needs to register that definition once and pin the ver
 external registry can provide both capabilities, but its backup, permissions, availability, and deletion policy then
 have to be coordinated separately with Iggy's retained messages.
 
-Running Apicurio Registry 3 in Kafka-backed mode requires a compacted topic, which Iggy's gateway does not provide. An
-embedded registry also lets Iggy check schema ids locally before appending a batch.
+Running an external registry on Iggy itself is also awkward. A registry that keeps its state in a compacted Kafka
+topic, as Confluent Schema Registry does with `_schemas`, cannot use the gateway because Iggy does not compact
+([apache/iggy#4521](https://github.com/apache/iggy/issues/4521)). Apicurio Registry 3 no longer relies on compaction,
+but it needs either a journal topic with unlimited retention or a separate database. An embedded registry avoids the
+second system and also lets Iggy check schema ids locally before appending a batch.
 
 This RFC assumes familiarity with Iggy, producers, consumers, and topics. Readers new to schema registries can start
 with the [IBM overview][ibm], [Conduktor guide][conduktor], or [Confluent course][course].
@@ -118,26 +128,37 @@ Each subject carries a compatibility rule. The default rule is `BACKWARD`, which
 must still read data written with the previous one. Subjects can choose another rule, and a global default covers
 subjects without an override. A failed registration stores nothing.
 
-Suppose the team adds a required Avro `currency` field without a default. Yesterday's orders have no value for it.
-Under `BACKWARD`, registration returns HTTP 409 with an `error_code` and a `message` explaining the
-incompatibility. The team can test the change without registering it and request details with `verbose=true`.
+Suppose the team had instead added `currency` as a required Avro field without a default. Yesterday's orders have no
+value for it. Under `BACKWARD`, registration returns HTTP 409 with an `error_code` and a `message` explaining the
+incompatibility.
+
+```text
+HTTP/1.1 409 Conflict
+{
+  "error_code": 409,
+  "message": "Schema is incompatible with version 1 of subject orders-value: field currency has no default"
+}
+```
+
+The team can test the change without registering it and request details with `verbose=true`.
 
 ### Enforcement is opt-in per topic
 
-A topic owner opts in by binding the topic to a subject. If any non-null value in a batch lacks a valid prefix or
-carries an id outside that subject, Iggy rejects the whole batch. Soft-deleted versions still count. Kafka
-tombstones pass. The check covers the schema id. Payload validation belongs to a later phase.
+A topic without a binding behaves exactly as it does today, and the registry alone never rejects a message. A topic
+owner opts in by binding the topic to a subject. If any non-null value in a batch lacks a valid prefix or carries an
+id outside that subject, Iggy rejects the whole batch. Ids of soft-deleted versions are still accepted. Kafka
+tombstones pass. The check covers the framing and the schema id. Payload validation belongs to a later phase.
 
 Binding a topic to an existing subject requires permission to manage both. Binding it to a new subject creates the
-subject with inherited settings. It accepts non-null values once its first schema is registered. A binding applies
-to new writes. An owner can change or remove it, and Iggy acknowledges the change once every shard has applied it.
-A bound subject and its versions are protected from permanent deletion.
+subject with inherited settings. The topic accepts non-null values once the subject's first schema is registered. A
+binding applies to new writes. An owner can change or remove it, and Iggy acknowledges the change once every shard has
+applied it. A bound subject and its versions are protected from permanent deletion.
 
 ## Reference-level explanation
 
 ### Integration with the existing server
 
-Verified on `master @ 9aa22b7fa`.
+The statements below describe `master` at commit `9aa22b7fa`.
 
 - Master has no key-value store. Replicated metadata is a set of typed state machines for users and streams. One
   consensus group orders their operations, shard 0 applies them, and every shard reads a local copy.
@@ -191,12 +212,12 @@ Missing subjects, versions, and schemas return HTTP 404 with codes 40401, 40402,
 schemas return HTTP 422 with code 42201. An incompatible registration returns HTTP 409 with code 409. A compatibility
 test returns `{"is_compatible":false}` for that candidate and includes a `messages` array only with `verbose=true`.
 
-Other errors include 42203 for an invalid compatibility level, 42204 for an invalid mode, 42205 for a forbidden
-import, and 42206 for a reference or dependent conflict. Iggy-specific quota exhaustion uses 42207. A full
-registration queue returns HTTP 429 and is retryable. Storage, timeout, forwarding, and exhausted-id-space failures
-use 50001, 50002, 50003, and 50004 respectively. Codes 42207 and 50004 are Iggy extensions to the mirrored
-numbering. Every registry error body has `error_code` and `message`. Binary produce errors remain Iggy status codes
-with empty bodies.
+Other errors include 42202 for an invalid version, 42203 for an invalid compatibility level, 42204 for an invalid
+mode, 42205 for a forbidden import, and 42206 for a reference or dependent conflict. Iggy-specific quota exhaustion
+uses 42207. A full registration queue returns HTTP 429 and is retryable. Storage, timeout, forwarding, and
+exhausted-id-space failures use 50001, 50002, 50003, and 50004 respectively. Codes 42207 and 50004 are Iggy
+extensions to the mirrored numbering. Every registry error body has `error_code` and `message`. Binary produce errors
+remain Iggy status codes with empty bodies.
 
 ### Delete behavior
 
@@ -208,8 +229,8 @@ the same global id, and soft-deleted versions continue to count toward the next 
 Deleting a whole subject soft-deletes every version and removes its compatibility and normalization overrides. A later
 registration inherits the global configuration unless a new override is created. Active dependents block deletion of a
 referenced version with HTTP 422 and error code 42206. A soft-deleted order still needs its pinned version of `Money`
-for replay. Iggy therefore proposes to allow soft deletion of that dependency but to refuse permanent deletion until
-the last dependent version has been permanently removed.
+for replay. This RFC therefore proposes to allow soft deletion of that dependency but to refuse permanent deletion
+until the last dependent version has been permanently removed.
 
 Hard deletion requires a preceding soft delete and a numeric version, not `latest`. It is refused while the version
 has an active or soft-deleted dependent or while any topic is bound to its subject. The latter rule is conservative
@@ -448,6 +469,9 @@ replaced atomically at each store commit position.
 
 ### The produce path and batches
 
+A binding is stored as a topic option that names the subject. The option is critical, so a node that does not know it
+refuses to serve the topic instead of appending unchecked batches.
+
 An opted-in topic rejects the whole batch when any value fails framing or schema-id validation. Partial acceptance is
 outside this proposal because it needs per-message outcomes and retry semantics that avoid duplicating accepted
 messages. A batch may contain different valid ids.
@@ -613,10 +637,10 @@ and its soft-deleted import after an attempted permanent deletion of the import.
 by readable and unreadable subjects and verify that listings omit unreadable subjects. A lookup by id must not
 return comments from a version the caller cannot read.
 
-Test a producer with only `send_messages` and auto-registration disabled. Start with an empty cache and fetch an
-order and its pinned imports. Registration, polling and lookup of an unrelated dependency version must fail. A
-topic manager must also be unable to bind an existing subject they cannot manage, even if another caller creates it
-between the initial check and the write.
+One permission test uses a producer with only `send_messages` and auto-registration disabled. Starting from an empty
+cache, it fetches an order and its pinned imports. Registration, polling and lookup of an unrelated dependency
+version must fail. A topic manager must also be unable to bind an existing subject they cannot manage, even if
+another caller creates it between the initial check and the write.
 
 Produce tests cover mixed valid ids, lengths zero through four, exactly five bytes, bad magic, unknown ids, GUID
 headers, native writes with reserved headers, gateway null and empty values, plain and enveloped records, and malformed
@@ -629,17 +653,17 @@ points, waits for metadata, and changes to topic bindings. Real clusters cover H
 permissions, storage migration and restore, and produce latency. Benchmarks report local hits, a newly registered
 id on a lagging node, a genuinely unknown id, and checkpoint time at each quota boundary.
 
-Compare a metadata snapshot containing the schema bodies with one that references immutable bodies already
-persisted by the key-value store, if it supports that layout. Keep registration and binding changes in the same
-metadata sequence. In the second layout, the bodies must survive the same failures as the records that reference
-them and travel with backups and state transfer. The store must persist each body before publishing its id and keep
-it as long as a recoverable snapshot or journal entry needs it.
+Snapshot tests compare a metadata snapshot containing the schema bodies with one that references immutable bodies
+already persisted by the key-value store, if the store supports that layout. Both layouts keep registration and
+binding changes in the same metadata sequence. In the second layout, the bodies must survive the same failures as the
+records that reference them and travel with backups and state transfer. The store must persist each body before
+publishing its id and keep it as long as a recoverable snapshot or journal entry needs it.
 
-For each layout, register a schema, append an order and restart before and after a metadata checkpoint. Interrupt a
-snapshot write and repeat with a change of primary and a lagging replica. A consumer with an empty cache must
-decode every acknowledged order with the original writer schema and imports. Measure checkpoint bytes and duration,
-recovery time, and 99th-percentile latency for metadata writes and appends on bound and unbound topics. Compare
-these with the same workload on an empty registry.
+For each layout, the test registers a schema, appends an order and restarts before and after a metadata checkpoint.
+It then interrupts a snapshot write and repeats the run with a change of primary and a lagging replica. A consumer
+with an empty cache must decode every acknowledged order with the original writer schema and imports. The runs record
+checkpoint bytes and duration, recovery time, and 99th-percentile latency for metadata writes and appends on bound
+and unbound topics, and compare them with the same workload on an empty registry.
 
 ## Drawbacks
 
@@ -710,8 +734,9 @@ work with that external service, but Iggy cannot enforce ids locally or tie sche
   [Redpanda Schema Registry](https://docs.redpanda.com/streaming/current/manage/schema-reg/schema-reg-overview/)
 - Karapace implements the same protocol as a standalone Apache-2.0 service and is the simplest external alternative
   when broker integration is unnecessary.
-- The AWS Glue Java serializer illustrates the cost of unresolved Protobuf imports. Versions 1.1.25 and 3.0.1 emit an import
-  in schema text without a registered version pin, and their reader cannot resolve a team's separate `money.proto`.
+- The AWS Glue Java serializer illustrates the cost of unresolved Protobuf imports. Versions 1.1.25 and 3.0.1 emit an
+  import in schema text without a registered version pin, and their reader cannot resolve a team's separate
+  `money.proto`.
   Iggy follows Confluent-style name, subject, and version references instead.
   [Glue 1.1.25](https://repo.maven.apache.org/maven2/software/amazon/glue/schema-registry-serde/1.1.25/),
   [Glue 3.0.1](https://repo.maven.apache.org/maven2/software/amazon/glue/schema-registry-serde/3.0.1/), and the
@@ -733,9 +758,12 @@ work with that external service, but Iggy cannot enforce ids locally or tie sche
 
 ## Unresolved questions
 
-- Can the key-value store commit a subject change and a topic binding together, and let a lagging node wait for that commit?
-- Can each shard read the ids locally? What limits apply to a complete write, including schema text, descriptors and references?
-- Which snapshot layout meets the recovery and latency requirements? Do the journal or snapshot changes require a coordinated upgrade?
+- Can the key-value store commit a subject change and a topic binding together, and let a lagging node wait for that
+  commit?
+- Can each shard read the ids locally? What limits apply to a complete write, including schema text, descriptors and
+  references?
+- Which snapshot layout meets the recovery and latency requirements? Do the journal or snapshot changes require a
+  coordinated upgrade?
 - What measured registry sizes and produce latencies should replace the starting quota values, and should those
   defaults be global server settings or per-tenant limits when Iggy gains tenant accounting?
 - Should later Iggy-specific binary registry commands be added for SDK efficiency? They are not needed for the
