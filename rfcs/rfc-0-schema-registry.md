@@ -96,8 +96,8 @@ of them to the schema id, following the split sketched in [discussion 2554][disc
 | Reserved | 3 bytes | Unchanged. These bytes stay zero. |
 
 An Iggy producer sets `schema` to 42 and sends the encoded Avro order as the payload, with nothing in front of it. A
-consumer that already knows the schema reads the same bytes as today. Messages stored before this change have zero in
-the field and read as messages without a schema id.
+consumer that already knows the schema reads the same bytes as today. Messages stored before the field is defined have
+zero there and read as messages without a schema id.
 
 Kafka clients keep the Confluent format, which puts the numeric schema id in front of the record value.
 
@@ -632,9 +632,9 @@ Editing compatibility from a screen waits until the API permission rules have sh
 ### Wire, storage, and SDK compatibility
 
 The schema id occupies four of the eight reserved bytes of the message header. The header keeps its size and layout, and
-topic segments, batches and payloads keep their format. A message stored before this change has zero in those bytes and
-reads as a message without a schema id. Whether existing clusters need a storage migration depends on the metadata
-journal and snapshot formats the key-value store adopts.
+topic segments, batches and payloads keep their format. A message stored before the field is defined has zero in those
+bytes and reads as a message without a schema id. Whether existing clusters need a storage migration depends on the
+metadata journal and snapshot formats the key-value store adopts.
 
 Servers and SDKs released before the field reject a message whose reserved bytes are not zero. An older node therefore
 refuses a batch that carries an id, and an older SDK fails to decode such a message when it polls. Producers on a topic
@@ -745,8 +745,8 @@ global id, so tooling that expects id lookup to return their exact submitted byt
 Carrying the id in the message header changes the message header type of every SDK, and nodes and SDKs released before
 the field reject a message that sets it. Readers of a topic have to upgrade before its writers start setting ids.
 Confluent compatibility on the message path then depends on the Kafka gateway, and the bytes stored for a translated
-record differ from the bytes its producer sent. A Protobuf payload still begins with its message indexes, so a reader
-without an Iggy or Confluent deserializer has to skip them.
+record differ from the bytes its producer sent. A Protobuf payload begins with its message indexes, so a reader without
+an Iggy or Confluent deserializer has to skip them.
 
 Protecting soft-deleted dependents adds a deletion constraint for clients. To permanently remove a shared type,
 an operator must first permanently remove every version that pins it, including soft-deleted history.
@@ -780,10 +780,10 @@ record, and a consumer that never contacts the registry reads it unchanged. The 
 header the server already walks, and it still works when a client encrypts the payload and the user headers. The message
 checksum already covers the field.
 
-Existing Kafka clients still expect the id in front of the record value, and the gateway meets that expectation at the
-edge. It already stores records in Iggy's own format so that Kafka and Iggy clients can share a topic, and moving five
-bytes between the record value and the header extends the same mapping. Keeping the prefix in stored payloads would give
-Kafka clients byte-identical storage, but every Iggy client would then write and strip Confluent framing.
+Existing Kafka clients expect the id in front of the record value, and the gateway meets that expectation at the edge.
+It already stores records in Iggy's own format so that Kafka and Iggy clients can share a topic, and moving five bytes
+between the record value and the header extends the same mapping. Storing the prefix in payloads would give Kafka
+clients byte-identical storage, but every Iggy client would then write and strip Confluent framing.
 
 ### Other decisions and their alternatives
 
@@ -853,7 +853,7 @@ work with that external service, but Iggy cannot enforce ids locally or tie sche
   first-release HTTP compatibility target and would add work to every SDK.
 - Is the split of the reserved header bytes sketched in [discussion 2554][discussion-2554] still the intended one?
   Should `format` be defined together with `schema`, or stay zero until a later change?
-- Should Protobuf message indexes stay in front of the payload? Moving them into a user header or into the three bytes
+- Should Protobuf message indexes sit in front of the payload? Carrying them in a user header or in the three bytes
   that stay reserved would leave a Protobuf payload with nothing but the message, as Confluent's header format does. The
   gateway would then need each id's schema type from the registry.
 - Should a gateway-written message with a translated value take a new `kafka.v` mapping version, so that an older
