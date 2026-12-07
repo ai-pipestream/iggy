@@ -8,22 +8,22 @@
 
 This proposal adds a schema registry to the Iggy server. Producers register Protobuf and Avro schemas under a subject,
 and the registry checks each new version against that subject's compatibility rule. A message carries its schema id in
-the message header, in four of the eight bytes Iggy reserved there, so its payload needs no id prefix. Consumers use
-that id to retrieve the writer schema. Existing serializers can use a defined Confluent-compatible subject and version
-API on Iggy's HTTP listener, and the Kafka gateway translates between their payload prefix and the header field. A topic
-owner can bind a topic to a subject so Iggy checks the schema ids in each batch before appending it. Work on JSON Schema
-and Thrift begins immediately after Protobuf and Avro pass the compatibility tests.
+the message header, in four of the eight bytes Iggy reserved there, and not in its payload. Consumers use that id to
+retrieve the writer schema. Existing serializers can use a defined Confluent-compatible subject and version API on
+Iggy's HTTP listener, and the Kafka gateway moves the id between their payload prefix and the header. A topic owner can
+bind a topic to a subject so Iggy checks the schema ids in each batch before appending it. Work on JSON Schema and
+Thrift begins immediately after Protobuf and Avro pass the compatibility tests.
 
 ## Motivation
 
 Kafka applications using registries such as Redpanda and Apicurio can keep the serializers they use with Confluent
 Schema Registry. The shared conventions let teams serialize and read each other's events consistently. Iggy proposes to
 support the same [registry API][registry-api], and the same [schema id wire format][wire-format] for Kafka clients that
-connect through the Kafka gateway. Inside Iggy the id travels in the reserved bytes of the message header, so stored
-payloads carry no id prefix.
+connect through the Kafka gateway. Inside Iggy the id is stored in the reserved bytes of the message header and not in
+the payload.
 
 A Java producer that registers `orders-value` could use Iggy's registry and Kafka gateway. A team that moves its
-producers to an Iggy SDK first could leave its consumers on the gateway, which restores the prefix their deserializers
+producers to an Iggy SDK first could leave its consumers on the gateway, which adds the prefix their deserializers
 expect. To replay existing records, the operator first imports the writer schemas and their dependencies, preserving the
 original ids and pinned versions.
 
@@ -59,8 +59,8 @@ sequenceDiagram
     P->>R: Register schema under a subject
     R->>R: Check compatibility
     R-->>P: Schema id
-    P->>T: Header id + payload (every message)
-    T-->>C: Header id + payload
+    P->>T: Id in the header + payload (every message)
+    T-->>C: Id in the header + payload
     C->>R: Fetch schema by id on cache miss
     R-->>C: Schema
     C->>C: Decode payload
@@ -84,10 +84,10 @@ A subject can opt into strict text matching. A comment edit then creates a new v
 by subject and version returns the exact submitted text. Fetching by id returns the first submitted text for that
 id that the caller can read.
 
-### Where the schema id travels
+### The schema id in the message header
 
-Every Iggy message header ends with eight reserved bytes, which producers send as zero today. This proposal gives four
-of them to the schema id, following the split sketched in [discussion 2554][discussion-2554].
+Every Iggy message header ends with eight reserved bytes, which producers send as zero today. This proposal uses four of
+them for the schema id, following the split sketched in [discussion 2554][discussion-2554].
 
 | Field | Size | Meaning |
 | --- | --- | --- |
@@ -110,8 +110,8 @@ Kafka clients keep the Confluent format, which puts the numeric schema id in fro
 On a topic bound to a subject, the Kafka gateway converts between the two forms. On produce it removes the first five
 bytes of the record value and writes the id to `schema`. On fetch it puts those five bytes back in front of every
 message whose `schema` is not zero. A Java producer with a Confluent serializer and a Rust consumer with an Iggy
-deserializer can then share a topic, and so can a Rust producer and a Java consumer. Clients configured to put a schema
-GUID in a Kafka header must select payload-prefix mode.
+deserializer can then use the same topic, and so can a Rust producer and a Java consumer. Clients configured to put a
+schema GUID in a Kafka header must select payload-prefix mode.
 
 Protobuf message indexes select a type by its position in the descriptor. The path `[1, 0]` selects the first nested
 message of the second top-level message. The length and indexes are `2, 1, 0`, which encode as the hex bytes `04 02 00`
@@ -153,7 +153,7 @@ incompatibility. The team can test the change without registering it and request
 A topic owner opts in by binding the topic to a subject. If any message in a batch has no schema id in its header or
 carries an id outside that subject, Iggy rejects the whole batch. Soft-deleted versions still count. Kafka tombstones
 pass. The check covers the schema id and never reads the payload. Payload validation belongs to a later phase. On a
-bound topic the Kafka gateway also translates the Confluent prefix as described above.
+bound topic the Kafka gateway also removes and restores the Confluent prefix as described above.
 
 Binding a topic to an existing subject requires permission to manage both. Binding it to a new subject creates the
 subject with inherited settings. The topic accepts messages with an id once that subject's first schema is registered. A
@@ -186,8 +186,8 @@ applied it. A bound subject and its versions are protected from permanent deleti
   wrote. On fetch it serves a message without `kafka.v` as a record whose value is the payload.
 - The `kafka.` namespace is a storage-mapping convention, not authenticated proof of origin. A native producer can
   write the same markers.
-- The Rust SDK has no payload serializer abstraction. Messages take raw bytes. Its optional client-side encryptor
-  encrypts the payload and the user headers and leaves the fixed header readable.
+- The Rust SDK has no payload serializer abstraction. Messages take raw bytes. The SDK can encrypt the payload and the
+  user headers on the client, and it does not encrypt the message header.
 
 ### The first-release protocol surface
 
@@ -492,22 +492,22 @@ An opted-in topic rejects the whole batch when any message fails the schema-id c
 proposal because it needs per-message outcomes and retry semantics that avoid duplicating accepted messages. A batch may
 contain different valid ids.
 
-The server reads the `schema` field of each message header during the walk that already verifies checksums. It does not
+The server reads the `schema` field of each message header while it walks the batch to verify checksums. It does not
 read the payload. The check runs after authorization and before encryption or replication. It validates every message
 and collects every error before rejecting the batch. The binary reply carries a new non-retryable `MissingSchemaId` or
 `InvalidSchemaId` status as appropriate, and the server log names each offending message position and id without logging
 payload bytes. A timeout waiting for metadata uses a separate retryable error. After any rejection the partition end
 offset is unchanged.
 
-#### Header check on a bound topic
+#### The schema-id check on a bound topic
 
-On every topic the `format` byte and the three reserved bytes must be zero, as all eight bytes must be today. A topic
-without a binding stores `schema` as the producer wrote it and checks nothing else. A bound topic applies the table
-below. An id belongs to the bound subject through an active or a soft-deleted version.
+On every topic the `format` byte and the three reserved bytes must be zero, as all eight bytes must be today. On a topic
+without a binding the server does not check `schema`. On a bound topic it applies the table below. An id is associated
+with the bound subject when an active or soft-deleted version of that subject has it.
 
 | Message on a bound topic | Required first-release behavior |
 | --- | --- |
-| `schema` holds an id of the bound subject | Accept. The payload and the user headers are not read. |
+| `schema` holds an id associated with the bound subject | Accept. The payload and the user headers are not read. |
 | `schema` holds any other nonzero value | Reject with `InvalidSchemaId`, after the single wait for metadata described above. |
 | `schema` is zero, with `kafka.v=1`, `kafka.value=null` and a payload length of one | Pass as a Kafka tombstone without an id. |
 | `schema` is zero in any other message | Reject with `MissingSchemaId`. |
@@ -518,10 +518,10 @@ weaken an authorization boundary because schema-id validation is not payload val
 permission can already pair a known id with arbitrary bytes. Treating a marked null value as a tombstone is consistent
 with that threat model. Topics without a binding never interpret these headers.
 
-#### Prefix translation at the Kafka gateway
+#### The Confluent prefix at the Kafka gateway
 
-The gateway learns from a topic's options whether the topic is bound. On a bound topic it translates each record value
-before it sends the batch to Iggy. On any other topic it stores the value unchanged, as it does today.
+The gateway learns from a topic's options whether the topic is bound. On a bound topic it applies the table below to
+each record value before it sends the batch to Iggy. On any other topic it stores the value unchanged, as it does today.
 
 | Record value produced to a bound topic | Gateway behavior |
 | --- | --- |
@@ -531,24 +531,24 @@ before it sends the batch to Iggy. On any other topic it stores the value unchan
 | Byte 0 not zero, or an id that is not positive | Refuse the record. |
 | Any value in a record with the `__value_schema_id` GUID header | Refuse the record as unsupported in this release. |
 
-A refused record fails its partition in the produce response with a non-retryable Kafka error, and so does a batch that
-Iggy rejects with `InvalidSchemaId`. A record that needs the gateway's envelope follows the same rules. The gateway
-removes the prefix from the value before it builds the envelope, so the server check never decodes one. Record keys are
-stored unchanged, and key subjects are not enforced in this release.
+When the gateway refuses a record, the produce response reports a non-retryable error for that partition. It reports the
+same when Iggy rejects the batch with `InvalidSchemaId`. A record that needs the gateway's envelope follows the same
+rules. The gateway removes the prefix from the value before it builds the envelope, so the server does not have to
+decode the envelope. Record keys are stored unchanged, and key subjects are not enforced in this release.
 
 On fetch the gateway rebuilds the record value of every message whose `schema` is not zero, whether the gateway or an
 Iggy client wrote it. The value is a zero byte, the id as four big-endian bytes, and then the payload or the value held
 in the envelope. A message with a zero `schema` is served as it is today. That covers tombstones, topics that were never
-bound, and prefixed values stored before a topic was bound. The rule follows the stored message rather than the current
-binding, so removing a binding does not change what a Kafka consumer reads from earlier messages.
+bound, and values with a prefix that were stored before a topic was bound. This depends on the stored message and not on
+the current binding, so removing a binding does not change what a Kafka consumer reads from earlier messages.
 
-The gateway's view of a binding can be out of date. If it sends an untranslated value to a topic that was just bound,
-Iggy answers `MissingSchemaId`, and the gateway reloads the topic's options and translates the batch before one retry.
-If it translates a value for a topic that was just unbound, the message is stored with its id and is still served
-correctly on fetch.
+The gateway's view of a binding can be out of date. If it sends a value with its prefix to a topic that was just bound,
+Iggy answers `MissingSchemaId`. The gateway then reloads the topic's options, removes the prefixes and retries once. If
+it removes the prefix for a topic that was just unbound, the message is stored with its id and is still served correctly
+on fetch.
 
-Protobuf message indexes are not part of the translation. They stay in front of the encoded message in the stored
-payload, and neither the gateway nor the server parses them.
+The gateway does not change Protobuf message indexes. They stay in front of the encoded message in the stored payload,
+and neither the gateway nor the server parses them.
 
 ### Permissions
 
@@ -636,10 +636,10 @@ topic segments, batches and payloads keep their format. A message stored before 
 bytes and reads as a message without a schema id. Whether existing clusters need a storage migration depends on the
 metadata journal and snapshot formats the key-value store adopts.
 
-Servers and SDKs released before the field reject a message whose reserved bytes are not zero. An older node therefore
-refuses a batch that carries an id, and an older SDK fails to decode such a message when it polls. Producers on a topic
-can start setting ids only after every node and every reader of that topic, including the Kafka gateway, runs a release
-that knows the field. Topics whose messages carry no id are unaffected.
+Servers and SDKs released before the field is defined reject a message whose reserved bytes are not zero. An older node
+therefore refuses a batch that carries an id, and an older SDK fails to decode such a message when it polls. Producers
+on a topic can start setting ids only after every node, every consumer of that topic and the Kafka gateway run a release
+that supports the field. Topics whose messages carry no id are unaffected.
 
 If older nodes cannot apply the new operations or restore the new snapshots, the proposed first release uses a
 coordinated upgrade. Operators stop all nodes, back up the cluster and upgrade every node before resuming writes.
@@ -660,8 +660,8 @@ exposes and tests its own API. Serializers remain optional.
    Once both pass, work on JSON Schema and Thrift can proceed alongside the remaining steps.
 3. Define the `schema` field of the message header in the server and the Rust SDK. Add the Rust serializer abstraction
    and Protobuf and Avro serializers on top of it.
-4. Add topic binding, the header check on produce and the prefix translation in the Kafka gateway. Carry the header
-   field, options, error mappings, and shared tests through all nine SDKs.
+4. Add topic binding and the schema-id check on produce. Make the Kafka gateway remove and restore the prefix on bound
+   topics. Carry the header field, options, error mappings, and shared tests through all nine SDKs.
 5. Replace the temporary store implementation with the Iggy key-value store behind the same interface, including any
    required storage migration. Additional serializers and web screens follow later.
 
@@ -675,9 +675,9 @@ lookup of an existing schema.
 Simple schemas exercise auto-registration. Reference cases pre-register dependencies unless the test user has the
 cluster-wide authority required for new unbound subjects.
 
-Framing tests check the message-index bytes for both `[0]` and `[1, 0]` on the Iggy path and on the gateway path and
-verify the decoded message type. Reordering the top-level messages must give the reordered schema a distinct id if
-accepted. Old records must still decode to their original types.
+Framing tests check the message-index bytes for both `[0]` and `[1, 0]`, for messages sent by an Iggy client and for
+records sent through the gateway, and verify the decoded message type. Reordering the top-level messages must give the
+reordered schema a distinct id if accepted. Old records must still decode to their original types.
 
 The Protobuf round trip includes a separately registered import. After a dependency gains a new version, a fresh
 consumer must still decode using the pinned version. Registration must fail when the pin exists but lacks the imported
@@ -712,9 +712,8 @@ takes effect on every shard.
 Store contract tests cover concurrent registration, normalization and compatibility changes, import races, deletion
 racing a dependent, crash recovery, and id exhaustion. The deterministic simulator covers revision conflicts, crash
 points, waits for metadata, and changes to topic bindings. Real clusters cover HTTP clients, gateway envelopes and
-prefix translation, readers on an SDK released before the header field, permissions, storage migration and restore, and
-produce latency. Benchmarks report local hits, a newly registered id on a lagging node, a genuinely unknown id, and
-checkpoint time at each quota boundary.
+prefixes, consumers on an older SDK, permissions, storage migration and restore, and produce latency. Benchmarks report
+local hits, a newly registered id on a lagging node, a genuinely unknown id, and checkpoint time at each quota boundary.
 
 Compare a metadata snapshot containing the schema bodies with one that references immutable bodies already
 persisted by the key-value store, if it supports that layout. Keep registration and binding changes in the same
@@ -742,10 +741,10 @@ Mirroring an existing protocol means living with soft deletes, numeric errors, s
 behavior. Semantic matching by default is a deliberate divergence. Strict subjects can retain several texts for one
 global id, so tooling that expects id lookup to return their exact submitted bytes must use subject-version reads.
 
-Carrying the id in the message header changes the message header type of every SDK, and nodes and SDKs released before
-the field reject a message that sets it. Readers of a topic have to upgrade before its writers start setting ids.
-Confluent compatibility on the message path then depends on the Kafka gateway, and the bytes stored for a translated
-record differ from the bytes its producer sent. A Protobuf payload begins with its message indexes, so a reader without
+Carrying the id in the message header changes the message header type of every SDK, and older nodes and SDKs reject a
+message that sets it. Consumers of a topic have to upgrade before its producers start setting ids. Confluent serializers
+work for producing and consuming only through the Kafka gateway, and the bytes stored for a Kafka record on a bound
+topic differ from the bytes its producer sent. A Protobuf payload begins with its message indexes, so a consumer without
 an Iggy or Confluent deserializer has to skip them.
 
 Protecting soft-deleted dependents adds a deletion constraint for clients. To permanently remove a shared type,
@@ -772,27 +771,27 @@ or coordinated deletion rules.
 Embedding the registry makes those properties available and lets existing clients keep their serializers. The cost
 is new metadata state, parser maintenance, shard-0 work, and a possible storage migration.
 
-### Why the id travels in the message header
+### Why the id is in the message header
 
 Iggy reserves eight bytes in every message header, and [discussion 2554][discussion-2554] sketched a schema id among
-them. Using that field keeps the framing byte and the id out of the payload. An Avro payload is then exactly the encoded
-record, and a consumer that never contacts the registry reads it unchanged. The produce check reads a fixed offset in a
-header the server already walks, and it still works when a client encrypts the payload and the user headers. The message
-checksum already covers the field.
+them. Using that field keeps the leading zero byte and the id out of the payload. An Avro payload is then exactly the
+encoded record, and a consumer that never contacts the registry reads it unchanged. The server reads the id from a
+header it already reads for every message, and the check still works when a client encrypts the payload and the user
+headers. The message checksum already covers the field.
 
-Existing Kafka clients expect the id in front of the record value, and the gateway meets that expectation at the edge.
-It already stores records in Iggy's own format so that Kafka and Iggy clients can share a topic, and moving five bytes
-between the record value and the header extends the same mapping. Storing the prefix in payloads would give Kafka
-clients byte-identical storage, but every Iggy client would then write and strip Confluent framing.
+Existing Kafka clients expect the id in front of the record value, and the gateway provides that. It already stores
+records in Iggy's own format so that Kafka and Iggy clients can use the same topic, and the five-byte prefix becomes one
+more part of that mapping. Storing the prefix in payloads would let the gateway store Kafka record values unchanged, but
+every Iggy client would then write and remove the Confluent prefix.
 
 ### Other decisions and their alternatives
 
 | Decision | Alternative | Why not the alternative |
 | --- | --- | --- |
 | Mirror the subject protocol | An Iggy-only protocol | Existing serializers and registration scripts would need replacement before using Iggy. |
-| Carry the id in the reserved header field | Carry it in front of the payload | Every Iggy consumer would strip Confluent framing, the produce check would read payload bytes, and a client-side encryptor would hide the prefix from that check. |
-| Carry the id in the reserved header field | Carry it in an Iggy user header | The server would parse the user headers of every message to find a reserved key, the key and value cost more bytes than a fixed field, and a client-side encryptor hides user headers too. |
-| Translate the prefix at the Kafka gateway | Store Kafka record values unchanged | An Iggy producer could not write a message that a Confluent deserializer reads without adding the prefix itself, and one topic would hold two forms of the id. |
+| Carry the id in the reserved header field | Carry it in front of the payload | Every Iggy consumer would remove the Confluent prefix, the produce check would read payload bytes, and client-side encryption would hide the prefix from that check. |
+| Carry the id in the reserved header field | Carry it in an Iggy user header | The server would parse the user headers of every message to find a reserved key, the key and value cost more bytes than the header field, and client-side encryption hides user headers too. |
+| Remove and restore the prefix at the Kafka gateway | Store Kafka record values unchanged | An Iggy producer could not write a message that a Confluent deserializer reads without adding the prefix itself, and one topic would hold the id in two places. |
 | Separate global canonical identity from version text | One body per subject or one body globally | The first duplicates global ids. The second cannot represent strict subjects. |
 | Resolve references from the registry | One flattened payload per registration | Flattening moves work onto every producer and loses the record of which shared versions each schema uses. |
 | Keep registry data in the key-value store | An internal compacted topic | Iggy has no compaction, and a private storage engine would duplicate metadata durability. |
@@ -807,7 +806,7 @@ work with that external service, but Iggy cannot enforce ids locally or tie sche
 ## Prior art
 
 - Confluent Schema Registry defined the subject and version protocol and the compatibility levels that this proposal
-  mirrors, and the payload-prefix framing that the Kafka gateway translates. Since Confluent Platform 8.1.1 its
+  mirrors, and the payload-prefix format that the Kafka gateway accepts and serves. Since Confluent Platform 8.1.1 its
   serializers can instead carry a schema GUID in a record header. Public documentation and observable client behavior
   form the compatibility target. No code or text comes from implementations under licenses that the Apache Software
   Foundation cannot accept.
@@ -853,14 +852,15 @@ work with that external service, but Iggy cannot enforce ids locally or tie sche
   first-release HTTP compatibility target and would add work to every SDK.
 - Is the split of the reserved header bytes sketched in [discussion 2554][discussion-2554] still the intended one?
   Should `format` be defined together with `schema`, or stay zero until a later change?
-- Should Protobuf message indexes sit in front of the payload? Carrying them in a user header or in the three bytes
-  that stay reserved would leave a Protobuf payload with nothing but the message, as Confluent's header format does. The
-  gateway would then need each id's schema type from the registry.
-- Should a gateway-written message with a translated value take a new `kafka.v` mapping version, so that an older
-  gateway build refuses it instead of serving it without its prefix?
+- Should Protobuf message indexes sit in front of the payload? Carrying them in a user header or in the three bytes that
+  stay reserved would leave a Protobuf payload with nothing but the message, and Confluent serializers that put the GUID
+  in a header also put the indexes there. The gateway would then need each id's schema type from the registry to find
+  the indexes in a record value.
+- Should a message whose prefix the gateway removed take a new `kafka.v` mapping version, so that an older gateway build
+  refuses it instead of serving it without its prefix?
 
-The deterministic simulator covers registration and deletion races, crash recovery, waits for metadata, and changes to
-topic bindings. Real infrastructure covers serializer compatibility, HTTP behavior, gateway codecs and prefix
-translation, storage migration, permissions, and produce cost. Partial batch acceptance, payload validation, dead-letter
-handling, bulk migration tooling, additional naming strategies, and web screens remain outside this proposal and need
-their own designs.
+The deterministic simulator covers registration and deletion races, crash recovery, waits for metadata, and changes
+to topic bindings. Real infrastructure covers serializer compatibility, HTTP behavior, gateway codecs, storage
+migration, permissions, and produce cost. Partial batch acceptance, payload validation, dead-letter handling, bulk
+migration tooling, additional naming strategies, and web screens remain outside this proposal and need their own
+designs.
