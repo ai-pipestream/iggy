@@ -93,7 +93,7 @@ as shown below. The split into a `format` byte, a four-byte `schema` id and thre
 
 | Field | Size | Meaning |
 | --- | --- | --- |
-| `format` | 1 byte | The format of the payload: 1 for JSON, 2 for Avro and 3 for Protobuf. Zero means a custom format or no format stated, which is also what existing messages carry. |
+| `format` | 1 byte | The format of the payload: 1 for JSON, 2 for Avro, 3 for Protobuf and 4 for Thrift. Zero means a custom format or no format stated, which is also what existing messages carry. |
 | `schema` | 4 bytes | The schema id as an unsigned little-endian integer, like the other header fields. Zero means the message has no schema id. |
 | Message indexes | 3 bytes | For Protobuf, the message indexes described below. Zero for every other format. |
 
@@ -638,7 +638,7 @@ and equivalent round trips are pinned in the integration suite. No other client 
 
 After the Protobuf and Avro compatibility tests pass, format work continues immediately with
 [JSON Schema](https://json-schema.org/specification), then [Apache Thrift](https://thrift.apache.org/docs/idl).
-Thrift extends the same operations with one additional schema type value and one additional `format` value.
+Thrift extends the same operations with one additional schema type value and uses `format` 4.
 
 A brief registry outage need not interrupt a consumer that has already resolved the writer schema. The Iggy client
 can reuse the descriptor and pinned imports cached for that registry and id. A loaded Protobuf class is usable when
@@ -914,7 +914,7 @@ work with that external service, but Iggy cannot enforce ids locally or tie sche
 - Should later Iggy-specific binary registry commands be added for SDK efficiency? They are not needed for the
   first-release HTTP compatibility target and would add work to every SDK.
 - Is the split of the reserved header bytes sketched in [discussion 2554][discussion-2554] still the intended one, and
-  are 1 for JSON, 2 for Avro and 3 for Protobuf the right `format` values?
+  are 1 for JSON, 2 for Avro, 3 for Protobuf and 4 for Thrift the right `format` values?
 - Can Protobuf message indexes take the three bytes that the sketch left reserved? If some of those bytes should stay
   reserved, the indexes can use fewer bytes and leave more paths in the payload, or stay in front of every Protobuf
   payload.
