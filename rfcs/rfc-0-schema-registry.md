@@ -402,10 +402,11 @@ registry work can stay on its development branch until then.
 #### Commit and recovery
 
 The metadata consensus group and each partition order their operations separately. A
-metadata checkpoint saves a snapshot at a committed operation. Iggy records the operation and snapshot checksum in
-the superblock before reclaiming the corresponding journal entries. Recovery restores the snapshot and replays
-subsequent committed operations. Partitions checkpoint independently, including when the write-ahead log reaches a
-size limit or a partition has been idle.
+metadata checkpoint saves a snapshot at a committed operation. For streams, a checkpoint writes only the streams
+changed since the previous checkpoint to new segment files and records every file making up the snapshot in a root.
+Iggy records the operation and snapshot checksum in the superblock before reclaiming the corresponding journal
+entries. Recovery restores the snapshot and replays subsequent committed operations. Partitions checkpoint
+independently, including when the write-ahead log reaches a size limit or a partition has been idle.
 
 A producer can register a schema and append an order before the next metadata checkpoint. After a restart the order
 may already be in a partition segment. The registry must recover the acknowledged id and its pinned imports even if
@@ -419,9 +420,10 @@ delete a schema while a topic still uses it.
 
 Where the schema bodies live inside that storage is an open choice for the store owners. Bodies can sit inside
 metadata snapshots with the records that reference them, or snapshots can reference immutable bodies the store
-persists separately. The second layout keeps snapshots smaller, but the store must then persist each body before its
-id becomes visible and keep it for as long as any snapshot, journal entry, backup or state transfer can still
-reference it. The test plan compares both layouts against the recovery and latency requirements.
+persists separately, much as a stream checkpoint root now lists segment files holding only changed streams. The
+second layout keeps snapshots smaller, but the store must then persist each body before its id becomes visible and
+keep it for as long as any snapshot, journal entry, backup or state transfer can still reference it. The test plan
+compares both layouts against the recovery and latency requirements.
 
 #### Concurrent registration and deletion
 
@@ -803,9 +805,9 @@ When a shard cannot find an id, the batch may wait for the node to catch up with
 attempts to send a well-formed but unknown id can incur that cost each time.
 
 Registry HTTP requests compete with other metadata operations on shard 0. Storing schema bodies and original texts
-in every metadata snapshot increases memory use and checkpoint time. Iggy normally starts a background checkpoint
-when half the metadata journal has committed since the previous checkpoint. If the journal nearly fills, metadata
-writes can wait for a checkpoint.
+with the metadata increases memory use. It also increases checkpoint time unless the store writes only changed
+records, as stream checkpoints now do. Iggy normally starts a background checkpoint when half the metadata journal
+has committed since the previous checkpoint. If the journal nearly fills, metadata writes can wait for a checkpoint.
 
 If the key-value store requires a coordinated upgrade, operators need downtime and a backup they can restore.
 
