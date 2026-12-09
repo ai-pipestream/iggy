@@ -99,7 +99,9 @@ as shown below. The split into a `format` byte, a four-byte `schema` id and thre
 
 An Iggy producer sets `schema` to 42 and `format` to Avro, and sends the encoded Avro order as the payload with nothing
 in front of it. A consumer that already knows the schema reads the same bytes as today. Messages stored before the
-fields are defined have zero there and read as messages without a schema id.
+fields are defined have zero there and read as messages without a schema id. A topic accepts nonzero fields only after
+its owner enables them with the topic option `message_schema_fields`, and an older client cannot poll such a topic.
+[Wire, storage, and SDK compatibility](#wire-storage-and-sdk-compatibility) explains why.
 
 Kafka clients keep the Confluent format, which puts the numeric schema id in front of the record value.
 
@@ -509,20 +511,42 @@ contain different valid ids.
 
 The server reads the `format` and `schema` fields of each message header while it walks the batch to verify checksums.
 It does not read the payload. The check runs after authorization and before encryption or replication. It validates
-every message and collects every error before rejecting the batch. The binary reply carries a new non-retryable
-`MissingSchemaId`, `InvalidSchemaId` or `InvalidSchemaFormat` status as appropriate, and the server log names each
-offending message position and id without logging payload bytes. A timeout waiting for metadata uses a separate
-retryable error. After any rejection the partition end offset is unchanged.
+every message and collects every error before rejecting the batch. The binary reply carries one of the new statuses
+below, and the server log names each offending message position and id without logging payload bytes. After any
+rejection the partition end offset is unchanged.
 
-On every topic the server checks the eight bytes of each message, as it checks today that they are zero. `format` must
-be zero or a defined value. The three message-index bytes must be zero unless `format` is Protobuf. For Protobuf they
-must hold one complete encoded array of message indexes followed by zeros, or `FF FF FF`. The server rejects a message
-that fails this check as it rejects a nonzero reserved field today.
+| Status | Code | Retryable | When |
+| --- | --- | --- | --- |
+| `MissingSchemaId` | 16000 | No | A message on a bound topic has a zero `schema` and is not a Kafka tombstone. |
+| `InvalidSchemaId` | 16001 | No | A message on a bound topic carries an id that the bound subject does not have. |
+| `InvalidSchemaFormat` | 16002 | No | `format` is not the type of the schema that the id names. |
+| `InvalidSchemaFields` | 16003 | No | `format`, `schema` or the message-index bytes are malformed on a topic with `message_schema_fields`. |
+| `SchemaMetadataTimeout` | 16004 | Yes | The node did not apply the metadata it waited for in time. |
+| `SchemaFieldsUnsupportedByClient` | 16005 | No | A client whose protocol version predates the fields polls a topic with `message_schema_fields`. |
+
+The 16000 range is new and holds only schema errors. The numbers are proposals until the implementation reserves them.
+
+Server-side stream encryption rebuilds each frame header when it encrypts a batch on ingest and decrypts it on poll, in
+`encrypt_batch_request` and `decrypt_batch_record`. Today both copy only bytes 8 to 40 of the frame and leave the rest
+zero. Both must copy bytes 40 to 48 unchanged, and an encrypted-stream round trip covers the fields.
+
+The field checks run only at produce admission. `BatchMessageHeader::decode` and every path that reads a stored or
+transferred batch, including segment recovery, state transfer, tiered upload and placed reads, verify the message
+checksum, which covers the eight bytes, and accept any value in them. A `format` value from a later release then never
+turns a durable batch into apparent damage, and the read paths pay nothing for the check.
+
+On a topic without `message_schema_fields`, admission rejects nonzero bytes with `InvalidReservedField` (4101), as it
+does today. On a topic with it, `format` must be zero or a defined value, and `schema` must be at most 2^31-1 because
+the Kafka gateway turns it into a positive signed Confluent id. The three message-index bytes must be zero unless
+`format` is Protobuf. For Protobuf they must hold one complete encoded array of message indexes followed by zeros, or
+`FF FF FF`. A message that fails this check is rejected with `InvalidSchemaFields`.
 
 #### The schema-id check on a bound topic
 
-On a topic without a binding the server does not check `schema`. On a bound topic it applies the table below. An id is
-associated with the bound subject when an active or soft-deleted version of that subject has it.
+A binding is the topic option `schema_subject`, which names the subject and requires `message_schema_fields`. Both
+options are critical, so a node that does not know them refuses to serve the topic instead of serving it without
+enforcement. On a topic without a binding the server does not check `schema`. On a bound topic it applies the table
+below. An id is associated with the bound subject when an active or soft-deleted version of that subject has it.
 
 | Message on a bound topic | Required first-release behavior |
 | --- | --- |
@@ -670,26 +694,65 @@ Editing compatibility from a screen waits until the API permission rules have sh
 
 ### Wire, storage, and SDK compatibility
 
-The `format` byte, the schema id and the message indexes occupy the eight reserved bytes of the message header. The
-header keeps its size and layout, and topic segments, batches and payloads keep their format. A message stored before
-the fields are defined has zero in those bytes and reads as a message without a schema id. Whether existing clusters
-need a storage migration depends on the metadata journal and snapshot formats the key-value store adopts.
+The `format` byte, the schema id and the message indexes occupy the eight reserved bytes at offsets 40 to 47 of the
+48-byte message frame, and at offsets 56 to 63 of the 64-byte message header that the SDKs expose. Byte 0 of the eight
+is `format`, bytes 1 to 4 are `schema` in little-endian order, and bytes 5 to 7 are the message indexes. The frame keeps
+its size and layout, and the message checksum already covers those bytes. Topic segments, batches and payloads keep
+their format. A message stored before the fields are defined has zero in those bytes and reads as a message without a
+schema id.
 
-Servers and SDKs released before the fields are defined reject a message whose reserved bytes are not zero. An older
-node therefore refuses a batch that carries an id, and an older SDK fails to decode such a message when it polls.
-Producers on a topic can start setting ids only after every node, every consumer of that topic and the Kafka gateway run
-a release that supports the fields. Topics whose messages leave the eight bytes zero are unaffected.
+#### Rollback and activation
 
-If older nodes cannot apply the new operations or restore the new snapshots, the proposed first release uses a
-coordinated upgrade. Operators stop all nodes, back up the cluster and upgrade every node before resuming writes.
-Each node must be able to finish an interrupted migration on restart. Restoring the backup discards writes accepted
-after the backup. The store owners need to confirm whether an empty registry changes either format and whether
-mixed server versions are safe.
+An older build does more than refuse a client batch that sets the fields. Every path that decodes a stored or
+transferred batch rejects a frame whose reserved bytes are not zero, and segment recovery treats such a batch as damage.
+An older build that walks a segment holding batches with ids truncates them as a torn tail, or refuses the partition
+when an older batch follows them. A rollback of the binary after the first id is stored could therefore lose
+acknowledged messages.
+
+The fields therefore stay inactive until the cluster activates them, and activation cannot be undone.
+
+1. Before activation every topic rejects nonzero bytes at admission, as today. A rolling upgrade and a rollback stay
+   safe while no message carries an id.
+2. The first metadata operation that sets `message_schema_fields` on any topic activates the cluster. Binding a topic
+   sets the option, so the first binding also activates it.
+3. Each node replaces its storage-format marker before it applies that operation, as the build that introduced
+   `IGGY-REVISION-CHECKSUMS-1` did. An older build then refuses the whole data directory at boot instead of reading
+   segments with ids as damage. A node that crashes between the marker write and the apply writes the marker again when
+   it replays the operation.
+4. Rolling back an activated cluster means restoring a backup taken before activation, which discards every write
+   accepted after it. The upgrade guide says so, and the server reports whether the cluster is activated.
+
+#### Server versions
+
+The registry and binding operations are new metadata operations that an older build cannot decode, so the release that
+adds them bumps `REPLICA_WIRE_REVISION`, as revisions 7 and 8 did for earlier operations. A release with another
+revision cannot be listed in `RELEASE_COMPATIBILITY`, so an older node cannot join a cluster of the new release. The
+first release with the registry therefore needs a coordinated upgrade even before activation. Operators stop all nodes,
+back up the cluster and upgrade every node before resuming writes. Each node must be able to finish an interrupted
+migration on restart. Restoring the backup discards writes accepted after the backup. If the registry state changes the
+metadata snapshot format, `SNAPSHOT_FORMAT_VERSION` advances as it did for format 23, and
+`MIN_READABLE_SNAPSHOT_FORMAT_VERSION` keeps an older node from restoring a snapshot it cannot read.
+
+#### Clients
+
+Older SDKs reject a polled frame whose reserved bytes are not zero and stop decoding the rest of the batch, so one
+message with an id would stall every older consumer of that partition. The release bumps `IGGY_PROTOCOL_VERSION`, and
+the server already learns each client's protocol version at login. A topic with `message_schema_fields` refuses a poll
+from a client with an older protocol version with `SchemaFieldsUnsupportedByClient`, so that client fails with a clear
+error at the first poll instead of stalling at the first message with an id. The Kafka gateway and the connectors
+runtime reach Iggy through the Rust SDK and pass the same gate. Topics without the option are unaffected.
 
 All nine SDKs, Rust, Node.js/TypeScript, Go, C#, Java, Swift, Python, C++, and PHP, gain the three header fields, the
-topic option, registry error mappings, and retry classification. Each SDK lets a producer set the fields, returns them
-to a consumer and stops rejecting nonzero values on read. Python, C++, and PHP may wrap Rust implementations, but each
-exposes and tests its own API. Serializers remain optional.
+two topic options, the new statuses, and retry classification. Python, C++, and PHP may wrap Rust implementations, but
+each exposes and tests its own API. Serializers remain optional.
+
+In the Rust SDK, `IggyMessageHeader` replaces `reserved: u64` with `format: MessageFormat`, `schema_id: u32` and
+`message_indexes: [u8; 3]`. `MessageFormat` has the variants `Unspecified`, `Json`, `Avro`, `Protobuf`, `Thrift` and
+`Unknown(u8)`, so a consumer can read a value that a later release defines. The other SDKs use the same names in their
+own casing. Every SDK exposes `reserved` publicly today, and removing it breaks code that builds a header literally, so
+each SDK keeps a deprecated `reserved` accessor that packs the three fields for one release. An SDK that sends the
+fields to a server that answers `InvalidReservedField` (4101) reports that the server or the topic does not accept
+schema fields, not the generic reserved-field error.
 
 ### Implementation order
 
@@ -753,6 +816,13 @@ enveloped records, and a binding that changes between two produce requests. Fetc
 client, by the gateway, and before the topic was bound. Every rejected batch leaves the partition end offset unchanged.
 Binding updates race with produce, and an acknowledged rebind takes effect on every shard.
 
+Activation tests start a cluster on the previous release, upgrade it and roll one node back before activation. They
+check that the previous release refuses an activated data directory at boot, that a node crashing between the marker
+write and the apply finishes activation on restart, and that no stored batch is truncated or refused on any of these
+paths. Client tests poll a topic with `message_schema_fields` with an older protocol version and expect
+`SchemaFieldsUnsupportedByClient`, send fields to an older server and expect the clear unsupported error, and round trip
+the fields through an encrypted stream.
+
 Store contract tests run against the temporary implementation during development and are completed against the
 finished Iggy key-value store before release. They cover concurrent registration, normalization and compatibility
 changes, import races, deletion racing a dependent, crash recovery, and id exhaustion. The deterministic simulator
@@ -788,9 +858,10 @@ behavior. Semantic matching by default is a deliberate divergence. Strict subjec
 global id, so tooling that expects id lookup to return their exact submitted bytes must use subject-version reads.
 
 Carrying the id in the message header changes the message header type of every SDK, and older nodes and SDKs reject a
-message that sets it. Consumers of a topic have to upgrade before its producers start setting ids. Confluent serializers
-work for producing and consuming only through the Kafka gateway, and the bytes stored for a Kafka record on a bound
-topic differ from the bytes its producer sent.
+message that sets it. Activation is one-way: after it, the only way back to an older release is a backup taken before
+activation. Consumers of a topic have to upgrade before its owner enables the fields. Confluent serializers work for
+producing and consuming only through the Kafka gateway, and the bytes stored for a Kafka record on a bound topic differ
+from the bytes its producer sent.
 
 The proposal gives all eight reserved bytes a meaning, three of them only for Protobuf. A later header field would have
 to use those three bytes under another `format` value or find room elsewhere. The Kafka gateway has to read the type of
@@ -924,6 +995,8 @@ work with that external service, but Iggy cannot enforce ids locally or tie sche
   Protobuf payload is always exactly the encoded message?
 - Should the Kafka gateway read schema types over the registry's HTTP routes, as proposed, or through the binary
   protocol it already uses?
+- Should activation follow the first `message_schema_fields` option, as proposed, or need a separate administrative
+  command?
 - Should a message whose prefix the gateway removed take a new `kafka.v` mapping version, so that an older gateway build
   refuses it instead of serving it without its prefix?
 
