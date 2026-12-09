@@ -169,15 +169,16 @@ the Confluent prefix as described above.
 
 Binding a topic to an existing subject requires permission to manage both. Binding it to a new subject creates the
 subject with inherited settings. The topic accepts messages with an id once that subject's first schema is registered. A
-binding applies to new writes. An owner can change or remove it, and Iggy acknowledges the change once every shard has
-applied it. A bound subject and its versions are protected from permanent deletion.
+binding applies to new writes. An owner can change or remove it. Iggy acknowledges the change once it is committed and
+applied on every shard of the node that answers. A bound subject and its versions are protected from permanent deletion.
 
 ## Reference-level explanation
 
 ### Integration with the existing server
 
 - The server has no key-value store. Replicated metadata is a set of typed state machines for users and streams. One
-  consensus group orders their operations, shard 0 applies them, and every shard reads a local copy.
+  consensus group orders their operations, shard 0 applies them, and every shard reads the applied state through its own
+  read handle.
 - Every node tracks the highest metadata operation it has applied. A request can name the operation it needs, and the
   node holds the request until it has applied that operation or answers with a retryable error. The Rust SDK stamps
   each request with the highest commit it has seen.
@@ -269,9 +270,11 @@ protocol's behavior.
 
 ### How clients reach the registry
 
-The registry routes mount on the existing HTTP listener under one path prefix. Every supported client is tested with a
-base URL that includes that prefix. A follower relays a registry write to the metadata primary as it relays other
-control-plane writes.
+The registry routes mount on the existing HTTP listener under the path prefix `/schema-registry`, so a client's base URL
+is the listener address followed by that prefix. Every supported client is tested with such a base URL. A follower
+relays a registry write to the metadata primary as it relays other control-plane writes. The registry routes have their
+own request body limit, sized so that a 1 MiB schema still fits after JSON escaping and its reference list, because an
+Avro schema is JSON inside a JSON string and can nearly double in size.
 
 Iggy uses its existing bearer authentication. For clients configured for HTTP Basic, the registry also accepts an Iggy
 username and that user's personal access token in the password field over HTTPS. Both forms use the token owner's
@@ -407,12 +410,13 @@ registry work can stay on its development branch until then.
 
 #### Commit and recovery
 
-The metadata consensus group and each partition order their operations separately. A
-metadata checkpoint saves a snapshot at a committed operation. For streams, a checkpoint writes only the streams
-changed since the previous checkpoint to new segment files and records every file making up the snapshot in a root.
-Iggy records the operation and snapshot checksum in the superblock before reclaiming the corresponding journal
-entries. Recovery restores the snapshot and replays subsequent committed operations. Partitions checkpoint
-independently, including when the write-ahead log reaches a size limit or a partition has been idle.
+The metadata consensus group and each partition order their operations separately. A metadata checkpoint saves a
+snapshot at a committed operation. For streams, a checkpoint writes only the streams changed since the previous
+checkpoint ([apache/iggy#5118](https://github.com/apache/iggy/pull/5118)) to new segment files and records every file
+making up the snapshot in a root. Iggy records the operation and snapshot checksum in the superblock before reclaiming
+the corresponding journal entries. Recovery restores the snapshot and replays subsequent committed operations.
+Partitions checkpoint independently, including when the write-ahead log reaches a size limit or a partition has been
+idle.
 
 A producer can register a schema and append an order before the next metadata checkpoint. After a restart the order
 may already be in a partition segment. The registry must recover the acknowledged id and its pinned imports even if
@@ -471,9 +475,16 @@ current position, wait until it applies that position, and check again. If the s
 provide the same way to find the last committed operation and wait for the node to apply it. A timeout is
 retryable. This rule applies to registry reads and to writes to bound topics.
 
-One produce batch collects all its missing ids and waits at most once for the node to catch up before rechecking
-them. A known id never waits. Binding updates are acknowledged only after all shards apply them, so an acknowledged
-rebind or unbind cannot be followed by a produce check using the previous binding.
+One produce batch collects all its missing ids and waits at most once for the node to catch up before rechecking them. A
+known id never waits. A node remembers each id it found unknown together with the primary position it waited for.
+Another miss for that id is rejected at once until the node applies an operation past that position, so a producer that
+keeps sending an unknown id costs one round trip to the primary, not one per batch.
+
+A binding change is acknowledged once it is committed and every shard of the answering node has applied it, and the
+reply carries its commit position. Another node applies it when it catches up, and until then it can check a batch
+against the previous binding. A caller that needs the new binding on every node passes the returned position as
+`minimum_metadata_op` on its produce requests. Waiting for every node instead would let one replica that is down block
+every binding change.
 
 #### Resource limits and shard access
 
@@ -502,10 +513,13 @@ before indexes, while ten thousand 100 KiB schemas add about a gigabyte. The byt
 bodies so that the second case cannot arise accidentally. Store owners must confirm where values reside and the real
 checkpoint cost before the defaults ship.
 
-Registry HTTP requests run on shard 0. Produce checks run on the shard holding the producer connection and use a local
-id set, which holds each id with its schema type. If every shard can read the store, that set comes from store
-snapshots. Otherwise registration and deletion publish the set beside replicated topic metadata. The valid set includes
-active and soft-deleted versions and is replaced atomically at each store commit position.
+Registry HTTP requests run on shard 0. The produce check runs inside the verifying walk on the shard that owns the
+partition, so it costs no second pass over the frames, and it reads a local id set that holds each id with its schema
+type. When the walk finds an id that the set lacks, the partition rejects the batch without waiting, and the connection
+shard waits for metadata beside `wait_for_partition_routable` and submits the batch once more. The partition's request
+path never waits on metadata. If every shard can read the store, the id set comes from store snapshots. Otherwise
+registration and deletion publish the set beside replicated topic metadata. The valid set includes active and
+soft-deleted versions and is replaced atomically at each store commit position.
 
 ### The produce path and batches
 
@@ -557,7 +571,7 @@ below. An id is associated with the bound subject when an active or soft-deleted
 | `schema` holds an id associated with the bound subject, and `format` is that schema's type | Accept. The payload and the user headers are not read. |
 | `schema` holds an id associated with the bound subject, and `format` is anything else | Reject with `InvalidSchemaFormat`. |
 | `schema` holds any other nonzero value | Reject with `InvalidSchemaId`, after the single wait for metadata described above. |
-| `schema` is zero, with `kafka.v=1`, `kafka.value=null` and a payload length of one | Pass as a Kafka tombstone without an id. |
+| `schema` is zero, with a `kafka.v` mapping version the server supports, `kafka.value=null` and a payload length of one | Pass as a Kafka tombstone without an id. |
 | `schema` is zero in any other message | Reject with `MissingSchemaId`. |
 
 The server compares `format` with the schema's type because the Kafka gateway uses `format` to rebuild a record value on
@@ -616,18 +630,21 @@ on fetch.
 
 ### Permissions
 
-Changing a subject's schemas, compatibility settings or mode requires `manage_topic` on every topic already bound
-to it. An existing subject with no bindings requires global `manage_streams`. Creating an unbound subject,
-including an import registered automatically by a serializer, also requires global `manage_streams`.
+Registry permissions reuse the existing topic checks. Changing a subject's schemas, compatibility settings or mode
+requires `Permissioner::update_topic` on every topic already bound to it. An existing subject with no bindings requires
+global `manage_streams`. Creating an unbound subject, including an import registered automatically by a serializer, also
+requires global `manage_streams`.
 
-To bind or rebind a topic, the caller needs `manage_topic` on that topic and permission to manage the destination
-subject if it exists. Iggy checks the existing bindings before adding the new one. Otherwise a topic manager could
-gain control of an unbound subject simply by attaching a topic. Unbinding requires `manage_topic` on the topic. As
-with Iggy's other metadata writes, the server checks permissions when applying the operation, including after a
-concurrent change to permissions or bindings.
+To bind or rebind a topic, the caller needs `Permissioner::update_topic` on that topic and permission to manage the
+destination subject if it exists. Iggy checks the existing bindings before adding the new one. Otherwise a topic manager
+could gain control of an unbound subject simply by attaching a topic. Unbinding requires `Permissioner::update_topic` on
+the topic. As with Iggy's other metadata writes, the server checks permissions when applying the operation, including
+after a concurrent change to permissions or bindings.
 
-A caller with `poll_messages` on a bound topic or global `manage_streams` can read the subject and the pinned
-versions it imports, including soft-deleted history needed for replay.
+A caller that passes `Permissioner::poll_messages` on a bound topic can read the subject and the pinned versions it
+imports, including soft-deleted history needed for replay. That check already accepts global `read_streams`,
+`read_topics` and `manage_topics` as well as per-topic grants, so anyone who can poll a bound topic can decode it.
+Global `manage_streams` can read every subject.
 
 A producer with only `send_messages` on a bound topic can look up a registered schema under that subject and fetch
 the schema and its pinned imports. Iggy uses the existing `Permissioner::append_messages` check. With
