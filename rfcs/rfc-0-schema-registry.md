@@ -395,10 +395,14 @@ registry work can stay on its development branch until then.
 | Read by key | Fetch a global schema, subject-version, configuration, or revision. |
 | Scan a prefix | List subjects, versions, bindings, and reverse references in key order. |
 | Conditional write | Test a bounded set of revisions and publish all registration changes atomically. |
+| Commit with topic metadata | Commit a subject change and the topic binding that depends on it as one operation, so neither survives a crash without the other. |
 | Durable commit | Match the failure durability of the topics whose messages carry registry ids. |
-| Commit position | Wait for the node to apply committed writes before reporting an unknown id. |
-| Bounded values | Store a 1 MiB schema text and account for it in memory and checkpoints. |
-| Shard access | Let each shard check ids and their schema types from active and soft-deleted versions of the bound subject locally. |
+| Visibility after commit | Return no id to a client and publish none to a shard before its write is committed and durable. A committed id never rolls back, so a view change cannot hand the same id to another schema. |
+| Commit position | Wait for the node to apply committed writes before reporting an unknown id. A read after the wait sees every write committed up to that position. |
+| Replication and state transfer | Hold the same records on every node, and carry them with state transfer, backups and restore. |
+| Version gates | Version the snapshot and wire formats so an older node refuses state it cannot read, as `MIN_READABLE_SNAPSHOT_FORMAT_VERSION` does for metadata snapshots. |
+| Bounded values | Store a 1 MiB schema text, a 16 MiB write with its references and 256 MiB in total, and account for all of it in memory and checkpoints. |
+| Shard access | Give the shard that runs the produce check a synchronous, allocation-free read of the ids and schema types of the bound subject's active and soft-deleted versions, with no cross-shard message. Replace that view atomically at one commit position. The check costs one lookup per distinct id in a batch. |
 | Delete by key | Remove individual version and global records during hard deletion. |
 
 #### Commit and recovery
