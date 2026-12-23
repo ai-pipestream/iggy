@@ -1,6 +1,6 @@
 - Feature Name: `schema_registry`
 - Start Date: 2026-11-18
-- RFC PR: [apache/iggy#5261](https://github.com/apache/iggy/pull/5261)
+- RFC PR: Local draft
 - Discussion: [apache/iggy#0000](https://github.com/apache/iggy/discussions/0000)
 - Iggy Issue: [apache/iggy#0000](https://github.com/apache/iggy/issues/0000)
 
@@ -161,8 +161,8 @@ with a stored version. Distinct imported ids can reference one canonical record.
 an explicit id, reuse the lowest live id for that identity.
 
 An optional client id in `READWRITE` is an Iggy extension. Normal compatibility checks still apply and Iggy
-assigns the version. Reject a conflicting id for an existing match in that subject. Since an explicit id
-reserves a number across all subjects, this proposal recommends a separate administrative check.
+assigns the version. Reject a conflicting id for an existing match in that subject. The permission
+to reserve a global id remains open.
 Two independent registries can assign the same id to different schemas. Copying ids cannot resolve that conflict.
 
 ### Topic options and batch admission
@@ -185,7 +185,8 @@ shared set of ids accepted by the subject. A sorted array and a cache of the las
 first. The normal id check requires no network call, allocation per message or payload decode. A topic with
 no ids and no binding can skip the check after structural and checksum validation.
 
-Check authorization and honor the recorded outcome of a committed retry before applying new policy.
+Check authorization and partition identity first. Honor a retained result for a committed retry before
+applying the current schema policy. Preserve the existing producer sequence and epoch checks.
 The partition primary checks the entire batch before it assigns offsets. Mixed valid ids are allowed.
 A rejection consumes neither offsets nor producer sequence numbers. Check the current policy again when a
 queued request advances. Validate before object storage upload and check the revision again at prepare.
@@ -303,10 +304,20 @@ Permanent deletion requires a prior soft delete. Check the following conditions 
 - No version still pins the target and no backup or in-flight transition needs the records.
 - The references, permissions and retention evidence used for the check are still current.
 
-Apply the same rules to whole-subject deletion. If work spans transactions, resume after a crash and
-recheck each step. Remove an id only with its last association and retire it permanently. Reclaim a shared
-canonical body only after its last id and all live snapshots release it. A version number can be reused
-only when no pin or replay obligation can resolve to a different schema.
+Remove an id only with its last association and retire it permanently. Reclaim a shared canonical body
+only after its last id and all live snapshots release it.
+
+Suppose a client deletes version 3 and loses the reply. An administrator then permanently removes it.
+If a new version takes number 3, the client's retry can hide the replacement. To keep numeric deletes
+safe, the proposal retires each issued version number under its subject name, even after subject
+recreation. Remember issued ranges across recovery. Imports may fill unused gaps but cannot reuse a
+retired number. This costs metadata and differs from [Confluent version reuse][deletion].
+
+Restrict version deletes to numeric targets. For whole-subject deletes, the proposal requires an
+`expected_revision` from the subject's version listing. Check it atomically before starting the delete.
+A missing or stale revision fails without changes. A retry must keep the original revision. Apply the
+same protection to every affected version. If removal spans transactions, resume only that deletion
+after a crash and recheck protection at each step.
 
 ### Storage contract
 
@@ -320,7 +331,7 @@ or assumed delivery date. These are the operations and guarantees the registry n
 | Conditional write | Test revisions and absent keys. Commit the version, id, allocator, pins, indexes and quota changes together or change nothing. |
 | Coordinate metadata | Order permission checks with mutations. Publish a binding and any new subject atomically. Retain prior associations across a change. |
 | Confirm and wait | Return the durable commit position. Support confirmation after a miss and a wait for local application through that position. |
-| Persist and recover | Acknowledge and expose ids only after durable quorum commit. Recover the same ids, text, pins, retired ids and replay evidence after failure or transfer. |
+| Persist and recover | Acknowledge and expose ids only after durable quorum commit. Recover ids, text, pins, retired ids, issued versions, subject revisions and replay evidence after failure or transfer. |
 | Pin and release | Keep a consistent read or backup alive within bounded resources. Defer reclamation until its last user releases it. |
 
 Parse and compare schemas outside the metadata commit. Check every input that can change the result,
@@ -339,9 +350,19 @@ snapshot that covers every copied append. Preserve the associations for the copi
 retention advances or the topic changes during the copy. Record the partition cuts, topic incarnations and
 metadata position together. Fail the backup if protection lapses or coverage cannot be proved.
 
-Release the hold only once the backup owns stable copies or pins for everything it needs. On restore, verify
-the graph and recover authorization state before serving affected partitions. A missing writer or import
-must fail restore for that partition. The backup tool and coordination mechanism remain open.
+Release the hold only once the backup owns stable copies or pins for everything it needs. Before serving
+restored data, verify the graph and reconcile permissions, including revocations since the backup.
+A missing writer or import must fail restore for that partition.
+
+Restoring an older backup can lose id assignments. For example, a producer can still hold id 81 for
+a schema registered after the backup. To resume under the same registry identity, prove that all
+issued and retired ids, version numbers and revision history remain protected. The backup's high-water
+mark alone cannot prove this, especially with explicit ids.
+
+Otherwise recover as a separate registry. Isolate old clients and outstanding requests before exposing
+it. Rebuild serializers and caches. Quarantine buffered records until their writer and pins are verified
+and remap them if necessary. A new registry name alone cannot fence old Kafka values because the
+prefix carries only a number. The backup tool and coordination mechanism remain open.
 
 ### HTTP compatibility target
 
@@ -358,7 +379,7 @@ such as `common%2Fmoney.proto` as part of a single subject name.
 | List subjects and versions | `GET /subjects`, `GET /subjects/{subject}/versions` |
 | Read by global id | `GET /schemas/ids/{id}`, `GET /schemas/ids/{id}/schema`, `GET /schemas/ids/{id}/versions` |
 | Inspect references | `GET /subjects/{subject}/versions/{version}/referencedby` |
-| Delete | `DELETE /subjects/{subject}`, `DELETE /subjects/{subject}/versions/{version}` |
+| Delete a numbered version | `DELETE /subjects/{subject}/versions/{version}` |
 | Configure compatibility and identity | `GET`, `PUT`, and `DELETE` on `/config` and `/config/{subject}` |
 | Test compatibility | `POST /compatibility/subjects/{subject}/versions/{version}`, `POST /compatibility/subjects/{subject}/versions` |
 | Import and inspect mode | `GET` and `PUT` on `/mode` and `/mode/{subject}` |
@@ -381,9 +402,11 @@ with details when `verbose=true`. Distinguish quota failures and retryable capac
 schemas. Return an explicit unsupported error for nonempty `metadata` or `ruleSet`, contexts, tags, GUID
 workflows and unsupported formats. Verify error shapes, retries and deletion responses per operation.
 
-Differences to document and test include semantic matching by default, explicit ids outside import,
-access-filtered results and stronger deletion protection. A successful Java round trip covers only the
-routes and options the client actually used.
+Differences include semantic matching by default, explicit ids outside import, access filtering and
+[deletion protection](#replay-and-deletion). Whole-subject `DELETE /subjects/{subject}` with
+`expected_revision` is an Iggy extension. The proposed version listing returns this opaque revision
+in a response header to a manager. It changes on every subject mutation, including recreation.
+Unconditional whole-subject deletion and deletion by `latest` are outside the compatibility target.
 
 ### Kafka gateway
 
@@ -391,11 +414,58 @@ Target the Java Avro and Protobuf serializers and deserializers at 8.1.1 with nu
 value schemas and `TopicNameStrategy`. Bind the Kafka topic name plus `-value`. Keys remain unchanged.
 Other naming strategies, header GUIDs and other client versions are outside this initial claim.
 
+#### Retries and binding changes
+
+Suppose an idempotent producer sends a one-byte value to an unbound topic. The partition commits it at offset 17
+but the reply is lost. The owner then binds the topic. If the gateway rejects the retry as too short
+for a schema prefix, the producer sees a failure for a successful write.
+
+The reverse change also matters. A gateway can strip a prefix just before the owner unbinds the topic.
+The partition now accepts any id in range. Kafka fetch can reconstruct the bytes, yet the write has
+no protected writer. A refresh only on schema errors misses this case.
+
+The proposal adds a condition to each gateway send, including sends to unbound topics. Carry the
+partition incarnation and the exact schema-option revision used to map the batch. Capture both for
+the same topic instance. Advance the revision on every policy change, including unbind. A minimum
+metadata position alone allows a newer, incompatible policy. The condition travels with the request
+and takes no space in stored messages.
+
+After structural checks and authorization, the partition primary decides in this order.
+
+1. Reject a different incarnation. Never redirect an outstanding send to a recreated topic.
+2. For an idempotent producer, check the producer id, epoch and sequence range in normal admission order.
+   Return the original offset for a retained duplicate. Preserve sequence and epoch errors. If an earlier
+   queued or in-flight copy can still commit, report an uncertain outcome.
+3. For a fresh write, require the expected revision at admission and again at prepare, including after
+   queueing or upload. If the owner view lags the partition's required revision, return a retryable
+   error. A mismatch consumes no sequence or offset. Only a matching revision permits
+   the owner's schema checks and append.
+
+If the gateway cannot map a well-formed batch under its cached policy, send the primary the same
+condition, record count and any producer fields for an ordered check that cannot append. Only a fresh
+batch under matching policy gets the schema refusal. This costs a round trip on that error path.
+Successful sends carry the condition with the batch. The original offset guarantee is limited to
+[retained producer state][idempotence]. Plain sends still have at-least-once semantics.
+
+On a definite revision mismatch with no append, refresh and remap once from the original records.
+Keep the producer sequence, deadline and memory budget. Return a retryable error on another change.
+A timeout alone never authorizes a remap.
+
+#### Record values
+
 On a bound topic reject short or empty non-null values, a nonzero magic byte, invalid ids and the
-`__value_schema_id` header. Strip exactly five bytes before any envelope encoding. A five-byte value
-can represent a valid zero-byte Avro record. Preserve an empty datum separately from a Kafka null.
-On an unbound topic leave record values unchanged. If a binding error indicates stale options, reload
-and retry once from the original record only when the first attempt definitely did not append.
+`__value_schema_id` header under the rules above. Strip exactly five bytes before any envelope encoding.
+On an unbound topic preserve the original value and leave the id zero.
+
+| Kafka value on a bound topic | Ordinary Iggy message | Fetch result |
+| --- | --- | --- |
+| Null | Id zero, null marker and placeholder | Null |
+| Empty non-null value | Reject because the prefix is missing | No append |
+| Five-byte prefix alone | Nonzero id, zero payload bytes and no value marker | The original five bytes |
+
+The last case can encode an Avro record with no fields. Bypass the gateway's empty-value placeholder
+for an id-bearing datum. An extra zero byte changes the data and fails the Avro trailing-byte check.
+Payload validation still rejects an incomplete datum, including Protobuf without message indexes.
 
 On fetch restore the prefix for each nonzero id from the stored message, independent of the current
 binding. For an envelope, extract the value first. Preserve zero-id records as stored, including data
@@ -462,11 +532,15 @@ All SDKs must preserve the field, expose the topic options and classify retryabl
 structs such as `RawMessage` can break struct literals and need a crate version change. Stored reads
 preserve the bytes and verify checksums. Only admission enforces zero in the remaining reserved bytes.
 
-HTTP has no login version gate. The proposal adds an authenticated `GET /version` capability for
-`schema_ids`. Old servers can silently ignore unknown message keys. Refuse an id-bearing HTTP send
-without confirmed support on the destination. Send `schema_id` on each message and return a nonzero id
-in the poll header alongside the packed `reserved` field. Test older HTTP decoders and mixed backends
-before claiming compatibility. A forwarder must deliberately clear an id to send to a topic without ids.
+HTTP has no login version gate. A load balancer can route a capability check and the actual send to
+different servers. The current [HTTP decoder][http-decoder] ignores unknown message keys but rejects
+unknown top-level keys. Require `"require_schema_ids": true` at the top level of any send with a
+nonzero `schema_id` on a message. An upgraded server rejects an id without that flag and validates
+the ids before append. Preserve the flag and ids through forwarding and retries. Never fall back to
+a send without them. Check older releases for rejection before claiming safe interoperability.
+
+Return a nonzero id in the HTTP poll header alongside the packed `reserved` field. Test older HTTP
+decoders. A forwarder must deliberately clear an id to send to a topic without ids.
 
 ### How to evaluate the proposal
 
@@ -477,8 +551,12 @@ tests against a test implementation and Iggy's production KV.
 | Integration test | Required observation |
 | --- | --- |
 | Replay across a rebind | Read 42 and 81 from a cold cache after restart. Protect 42 and its old imports until the last retained copy expires. Deny unrelated versions and respect revocation. |
-| Backup and recovery | Interrupt a checkpoint after registration and append. Copy during a rebind and retention advance. Restore the old writer and pins. Reject an incomplete backup. |
-| Native and Kafka clients | Run Java to Rust and Rust to Java with and without auto-registration. Compare bytes for nested Protobuf indexes, empty Avro records, nulls, envelopes and encoded import names. |
+| Lost Kafka reply | Commit a short value at offset 17, bind, then retry the retained producer sequence through another gateway. Return 17 without another append. An in-flight copy stays uncertain. A fresh short value fails. |
+| Stale mapping | Pause after prefix removal, unbind, then resume. Reject the stale attempt without consuming a sequence. Remap to the original value with id zero. For a rebind that shares the id, protect the new association on a fresh append. |
+| Backup and recovery | Interrupt a checkpoint after registration and append. Copy during a rebind and retention advance. Verify the old writer and pins. Reject an incomplete backup. After rollback, isolate a producer with an id issued after the cut. |
+| Deletion retries | Lose a delete reply, remove the version permanently, recreate the subject, then retry. Neither the old version number nor a stale subject revision may delete the replacement. |
+| HTTP downgrade | Send an id through a new frontend to an old decoder. Verify rejection, no append and no retry without the required flag. |
+| Native and Kafka clients | Run Java to Rust and Rust to Java with and without auto-registration. Compare nested Protobuf indexes, envelopes and encoded import names. With validation on, distinguish Kafka null, empty value and a five-byte Avro record. |
 | Protocol and identity | Check each route, error and flag independently. Exercise alias ids, strict text, changed pins, soft deletes, conflicting imports, old clients and upgrades. |
 | Validation | Compare with decoders and fuzz malformed and worst-case inputs. Exercise queued, encrypted and placed batches. A rejected batch leaves the offset and producer sequence unchanged. |
 
@@ -524,6 +602,9 @@ The production release also depends on the separate KV project.
   values. The optional mode here has a similar goal with Iggy's batch semantics.
 
 [registry-api]: https://docs.confluent.io/platform/current/schema-registry/develop/api.html
+[idempotence]: ../gateways/kafka/docs/IDEMPOTENCE.md
+[http-decoder]: ../core/common/src/http/messages/send_messages.rs
+[deletion]: https://docs.confluent.io/platform/current/schema-registry/schema-deletion-guidelines.html
 [wire-format]: https://docs.confluent.io/platform/current/schema-registry/fundamentals/serdes-develop/index.html#wire-format
 [java-bytes]: https://github.com/confluentinc/schema-registry/blob/v8.1.1/avro-serializer/src/main/java/io/confluent/kafka/serializers/AbstractKafkaAvroSerializer.java#L174-L179
 
@@ -531,7 +612,10 @@ The production release also depends on the separate KV project.
 
 - How can partitions prove which writers remain in use across retention, replay and backup at acceptable cost?
   Which component coordinates the backup cut with KV and partition recovery?
-- What authority must a subject manager have to share another subject's dependencies or reserve a global id?
+- Who can reserve an explicit schema id? What permission allows a subject manager to share a dependency?
+- How should the gateway carry the revision and request a decision without an append? Can the existing
+  partition admission path order that check with queued sends without extra work on successful writes?
+- Are version retirement and conditional whole-subject deletion acceptable compatibility trade-offs?
 - Should a soft-deleted writer remain eligible for new writes if it no longer participates in compatibility checks?
 - What limits keep validation affordable for other partitions? How should the gateway handle enveloped
   tombstones and Java's raw top-level Avro `bytes` values? Can clients that always qualify lookups by
