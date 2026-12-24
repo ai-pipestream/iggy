@@ -34,7 +34,7 @@ Before checkout sends its first order, the team registers the Avro schema for `O
 
 Later, the team adds `currency` with a default of `USD`. The registry accepts the change as version 2 of `orders-value` and assigns the new schema ID `43`. New orders carry `43`, while yesterday’s orders still carry `42`. Billing can cache both schemas by ID.
 
-Version numbers are local to a subject. Schema IDs apply across the registry. If another team registers the original `Order` schema under a new subject, it gets version 1 there and reuses ID `42`.
+Each subject has its own version history. If another team registers the `Order` schema with `currency` under a new subject, it becomes version 1 there and remains version 2 under `orders-value`. Both versions share schema ID `43` because they identify the same schema in the registry.
 
 ### Schema registration and lookup
 
