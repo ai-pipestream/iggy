@@ -15,17 +15,27 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::cell::{Cell, Ref, RefCell};
-use std::collections::BTreeMap;
-use std::io;
-use std::ops::RangeInclusive;
-use std::path::{Path, PathBuf};
-use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::task::{Wake, Waker};
-use std::time::Duration;
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on, reuses names for each step, \
+              and drops the values that it does not check with `let _`"
+)]
 
+use crate::commit_batch::{QueuedCommit, encode_commit_batch};
+use crate::host::NoopHost;
+use crate::metrics::{ShardMetrics, frame_drop_reason, frame_drop_variant};
+use crate::shards_table::{PapayaShardsTable, ShardsTable};
+use crate::test_support::{advance_and_tick, connect_replica_on};
+use crate::{
+    IggyShard, LifecycleFrame, PARTITION_REPAIRS_INFLIGHT_MAX,
+    PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX, PARTITION_VIEW_CHANGES_INFLIGHT_MAX,
+    PartitionConsensusConfig, REPAIR_GAP_DEBOUNCE_TICKS_MIN, Receiver, ReconcileOp,
+    ReplicaTopology, ShardFrame, ShardIdentity, TaggedSender, channel, next_stalled_repair_peer,
+    next_transfer_peer, shard_channel,
+};
 use consensus::{
     ArtifactProgress, Consensus, ConsensusClock, DvcSuffix, GroupConfiguration, HeartbeatSchedule,
     Learner, LearnerSet, LocalPipeline, MetadataHandle, PartitionsHandle, Pipeline, Plane,
@@ -84,28 +94,29 @@ use server_common::send_messages::{
 };
 use server_common::sharding::{IggyNamespace, PartitionLocation, ShardId};
 use server_common::{Message, MessageBag, SegmentStorage};
-
-use crate::commit_batch::{QueuedCommit, encode_commit_batch};
-use crate::host::NoopHost;
-use crate::metrics::{ShardMetrics, frame_drop_reason, frame_drop_variant};
-use crate::shards_table::{PapayaShardsTable, ShardsTable};
-use crate::test_support::{advance_and_tick, connect_replica_on};
-use crate::{
-    IggyShard, LifecycleFrame, PARTITION_REPAIRS_INFLIGHT_MAX,
-    PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX, PARTITION_VIEW_CHANGES_INFLIGHT_MAX,
-    PartitionConsensusConfig, REPAIR_GAP_DEBOUNCE_TICKS_MIN, Receiver, ReconcileOp,
-    ReplicaTopology, ShardFrame, ShardIdentity, TaggedSender, channel, next_stalled_repair_peer,
-    next_transfer_peer, shard_channel,
-};
+use std::cell::{Cell, Ref, RefCell};
+use std::collections::BTreeMap;
+use std::io;
+use std::ops::RangeInclusive;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::task::{Wake, Waker};
+use std::time::Duration;
 
 mod commit_batches;
 mod control_frames;
 mod io_lanes;
+mod metadata_fences;
 mod metadata_repair;
+mod migration_seals;
+mod poisoned_journal;
 mod released_bodies;
 mod repair_donors;
 mod repair_rings;
 mod transfer_rearm;
+mod transfer_stall;
 mod view_adoption;
 
 const SEGMENT_BYTES: u64 = 1024 * 1024;
@@ -164,6 +175,7 @@ fn metadata_prepares(head: u64, view: u32) -> Vec<Message<PrepareHeader>> {
                 header.op = op;
                 header.parent = parent;
                 header.timestamp = op;
+                header.retry_capacity = u32::try_from(consensus::CLIENTS_TABLE_MAX).unwrap();
                 header.size = u32::try_from(size).unwrap();
                 header.checksum_body = u128::from(iggy_common::calculate_checksum(&body));
                 header.checksum = header.identity_checksum();
@@ -202,7 +214,6 @@ impl HeadlessReplica {
     /// Replica `replica` in [`REPAIR_VIEW`] with `held` journaled. With
     /// `persisted`, its partition WAL lives in that directory and its views go
     /// to that superblock store.
-    #[allow(clippy::future_not_send)]
     async fn journaled(
         replica: u8,
         namespace: IggyNamespace,
@@ -291,7 +302,6 @@ impl HeadlessReplica {
 
     /// One tick sweep and one pass of the IO lane, then one tick of wall time
     /// for the WAL and superblock tasks that the lane spawned.
-    #[allow(clippy::future_not_send)]
     async fn step(&self, scratch: &mut Vec<IggyNamespace>) {
         assert!(self.owner.tick_partitions(scratch).await.is_none());
         self.owner.service_partition_io().await;
@@ -430,16 +440,51 @@ fn test_owner_of_geo_topic<B: MessageBus + Clone + 'static>(
 fn test_owner_shaped<B: MessageBus + Clone + 'static>(
     bus: &B,
     store: Option<&Rc<HeldSuperblock>>,
-    (repair_memory, repair_rings): (
+    budgets: (
         Option<Arc<partitions::RepairMemoryBudget>>,
         Option<Rc<partitions::RepairRingBudget>>,
     ),
     shape: impl FnOnce(&mut Topic),
 ) -> (IoTestShard<B>, TaggedSender) {
-    let shard_id = ShardId::new(0);
+    test_owner_of_metadata(bus, store, budgets, |inner| {
+        shape(
+            &mut inner
+                .items
+                .make_mut(0, metadata::stm::stamped_slab::WITHOUT_OP)
+                .expect("the stream")
+                .topics[0],
+        );
+    })
+}
+
+/// The test owner, its committed metadata shaped by `shape`.
+fn test_owner_of_metadata<B: MessageBus + Clone + 'static>(
+    bus: &B,
+    store: Option<&Rc<HeldSuperblock>>,
+    budgets: (
+        Option<Arc<partitions::RepairMemoryBudget>>,
+        Option<Rc<partitions::RepairRingBudget>>,
+    ),
+    shape: impl FnOnce(&mut StreamsInner),
+) -> (IoTestShard<B>, TaggedSender) {
+    test_owner_with_slots(bus, store, budgets, shape, None)
+}
+
+fn test_owner_with_slots<B: MessageBus + Clone + 'static>(
+    bus: &B,
+    store: Option<&Rc<HeldSuperblock>>,
+    (repair_memory, repair_rings): (
+        Option<Arc<partitions::RepairMemoryBudget>>,
+        Option<Rc<partitions::RepairRingBudget>>,
+    ),
+    shape: impl FnOnce(&mut StreamsInner),
+    slots: Option<(ShardId, partitions::TransferSlots)>,
+) -> (IoTestShard<B>, TaggedSender) {
+    let shard_id = slots.as_ref().map_or(ShardId::new(0), |(id, _)| *id);
     let config = PartitionsConfig {
         messages_required_to_save: 100,
         size_of_messages_required_to_save: IggyByteSize::from(SEGMENT_BYTES),
+        disk_io: server_common::disk_io::DiskIo::Buffered,
         validate_checksum: true,
         segment_size: IggyByteSize::from(SEGMENT_BYTES),
         preallocate_segments: false,
@@ -447,6 +492,9 @@ fn test_owner_shaped<B: MessageBus + Clone + 'static>(
         path_layout: PartitionPathLayout::default(),
     };
     let mut partitions = IggyPartitions::new(shard_id, config);
+    if let Some((_, slots)) = slots {
+        partitions = partitions.with_transfer_slots(slots);
+    }
     if let Some(budget) = repair_memory {
         partitions = partitions.with_repair_memory(budget);
     }
@@ -457,7 +505,6 @@ fn test_owner_shaped<B: MessageBus + Clone + 'static>(
     let mut inner = StreamsInner::default();
     let mut stream = Stream::default();
     let mut topic = Topic::default();
-    shape(&mut topic);
     for partition_id in 0..TEST_PARTITIONS {
         let namespace = IggyNamespace::new(0, 0, partition_id);
         let consensus = VsrConsensus::new(
@@ -491,7 +538,10 @@ fn test_owner_shaped<B: MessageBus + Clone + 'static>(
     }
     stream.topics.insert(topic);
     inner.items.insert(Arc::new(stream), WITHOUT_OP);
-    let metadata = IoTestMetadata::new((Users::default(), (inner.into(), ())));
+    shape(&mut inner);
+    let users = Users::default();
+    users.ensure_root_user("iggy", "password-hash");
+    let metadata = IoTestMetadata::new((users, (inner.into(), ())));
     let metadata = IggyMetadata::new(None, None, None, None, metadata, None);
     let (sender, inbox, replies) = shard_channel(0, 2, 1);
     let owner = IoTestShard::<B>::new(
@@ -579,7 +629,6 @@ fn repairing_replica(
 
 /// Copies of the first `ops` prepares that the primary of [`REPAIR_VIEW`]
 /// journals, one send each, as a peer serves them.
-#[allow(clippy::future_not_send)]
 async fn primary_prepares(
     bus: &Rc<IggyMessageBus>,
     namespace: IggyNamespace,
@@ -590,7 +639,6 @@ async fn primary_prepares(
 
 /// [`primary_prepares`] whose one message per send carries `payload_len`
 /// bytes.
-#[allow(clippy::future_not_send)]
 async fn sized_primary_prepares(
     bus: &Rc<IggyMessageBus>,
     namespace: IggyNamespace,
@@ -602,7 +650,6 @@ async fn sized_primary_prepares(
 
 /// The primary of [`REPAIR_VIEW`] after it journaled the first `ops` sends
 /// of `payload_len` bytes each, with a copy of each prepare.
-#[allow(clippy::future_not_send)]
 async fn journaling_primary(
     bus: &Rc<IggyMessageBus>,
     namespace: IggyNamespace,
@@ -622,7 +669,9 @@ async fn journaling_primary(
     );
     consensus.set_view(REPAIR_VIEW);
     consensus.set_log_view(REPAIR_VIEW);
+    consensus.mark_superblock_durable(REPAIR_VIEW, REPAIR_VIEW);
     consensus.init();
+    consensus.mark_superblock_durable(REPAIR_VIEW, REPAIR_VIEW);
     let mut origin: IggyPartition<_, HeldSuperblock> = IggyPartition::with_in_memory_storage(
         Arc::new(PartitionStats::default()),
         consensus,
@@ -644,7 +693,6 @@ async fn journaling_primary(
 
 /// Run `rounds` stall rounds, one per sweep, and record after each the
 /// peer of the repair session and of the transfer session.
-#[allow(clippy::future_not_send)]
 async fn stall_rounds(
     owner: &IoTestShard,
     namespace: IggyNamespace,
@@ -664,7 +712,6 @@ async fn stall_rounds(
 
 /// Backs the first segment with files, so flushes and transfer plans read
 /// the bytes they name.
-#[allow(clippy::future_not_send)]
 async fn attach_segment_files(
     partition: &mut IggyPartition<Rc<IggyMessageBus>, HeldSuperblock>,
     directory: &Path,
@@ -760,6 +807,10 @@ fn sized_send_request(
         .unwrap()
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "only view-control frames are built here, and any other command fails the test"
+)]
 fn view_control_message(
     namespace: IggyNamespace,
     command: Command,
@@ -814,7 +865,6 @@ struct HeldSuperblock {
     held: RefCell<Option<oneshot::Receiver<()>>>,
 }
 
-#[allow(clippy::future_not_send)]
 impl SuperblockStore for HeldSuperblock {
     async fn write(&self, _payload: &[u8]) -> io::Result<()> {
         let held = self.held.borrow_mut().take();
@@ -836,11 +886,15 @@ mod fresh_writes;
 
 mod geo_commits;
 
+mod geo_link_positions;
+
 mod geo_positions_resume;
 
 mod manifest_publishes;
 
 mod object_deletes;
+
+mod peer_copies;
 
 mod peer_manifest_follows;
 

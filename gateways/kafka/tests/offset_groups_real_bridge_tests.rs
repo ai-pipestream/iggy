@@ -19,6 +19,17 @@
 //! report a group with no members on the coordinator whose offsets are in Iggy, as Kafka keeps
 //! such a group and reports it as `Empty`. `DeleteGroups` and `OffsetDelete` delete those offsets.
 //! Responses are decoded by hand for the reason that `create_topics_real_bridge_tests.rs` gives.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on and reuses names from one step to the next"
+)]
 
 #[path = "common/codec.rs"]
 mod codec;
@@ -128,6 +139,8 @@ async fn state_with_groups(
 async fn state_through(server: &TestServer, relay: &PausingRelay) -> GatewayState {
     let mut config = server.test_config();
     config.address.clone_from(&relay.address);
+    // The shared memory link would take the bridge past the relay.
+    config.ipc_enabled = false;
     let groups = GroupCoordinatorConfig {
         min_session_timeout: Duration::from_secs(1),
         deletion_hold: Duration::from_millis(500),
@@ -142,6 +155,14 @@ const PAST_SDK_DEADLINE: Duration = Duration::from_secs(31);
 
 /// Past the 45 s for which a write waits for an earlier write in doubt on its client to settle.
 const PAST_SLOT_LIMIT: Duration = Duration::from_secs(48);
+
+// Only the client timers can make progress while the relay holds the request.
+// Run them in order and resume real time before the next network operation.
+async fn expire_held_request() {
+    tokio::time::pause();
+    tokio::time::sleep(PAST_SDK_DEADLINE).await;
+    tokio::time::resume();
+}
 
 /// A TCP relay to a server that numbers its connections in the order they open. It can hold what
 /// the client sends on one of them, so a call there waits, unanswered, until it is released.
@@ -417,19 +438,28 @@ async fn join(state: &GatewayState, group: &str) -> String {
 
 /// [`join`] with `params`.
 async fn join_with(state: &GatewayState, params: &JoinGroupParams<'_>) -> String {
+    let (error, member_id) = join_answer(state, params).await;
+    assert_eq!(error, ERROR_NONE, "the join");
+    member_id
+}
+
+/// The code and the member id of a `JoinGroup` answer.
+async fn join_answer(state: &GatewayState, params: &JoinGroupParams<'_>) -> (i16, String) {
     let body = build_join_group_request(JOIN_VERSION, params);
     let response = handle_request_bounded(state, API_KEY_JOIN_GROUP, JOIN_VERSION, body)
         .await
         .expect_response("JoinGroup answers");
     let mut d = Decoder::new(response);
     let _throttle_time_ms = d.read_i32().expect("throttle_time_ms");
-    assert_eq!(d.read_i16().expect("error_code"), ERROR_NONE, "the join");
+    let error = d.read_i16().expect("error_code");
     let _generation_id = d.read_i32().expect("generation_id");
     let _protocol_name = d.read_nullable_string().expect("protocol_name");
     let _leader = d.read_nullable_string().expect("leader");
-    d.read_nullable_string()
+    let member_id = d
+        .read_nullable_string()
         .expect("member_id")
-        .expect("a member id")
+        .expect("a member id");
+    (error, member_id)
 }
 
 async fn leave(state: &GatewayState, group: &str, member_id: &str) {
@@ -728,8 +758,17 @@ async fn given_iggy_unreachable_should_answer_from_the_live_groups_once_a_scan_f
     let data_dir = tempfile::tempdir().expect("tempdir");
     let server = TestServer::spawn(data_dir.path()).await;
     let state = connected_state(&server).await;
-    join(&state, "live-app").await;
-    drop(server);
+    join_with(
+        &state,
+        &JoinGroupParams {
+            group_id: "live-app",
+            session_timeout_ms: 60_000,
+            rebalance_timeout_ms: 60_000,
+            ..JoinGroupParams::default()
+        },
+    )
+    .await;
+    let _port_guard = server.stop();
 
     assert_eq!(
         list(&state, &["Stable"], &[]).await,
@@ -889,7 +928,7 @@ async fn given_a_group_deletion_in_doubt_commits_should_wait_until_its_outcome_i
         delete_groups(&state, &[GROUP]).await,
         vec![(GROUP.to_string(), ERROR_COORDINATOR_LOAD_IN_PROGRESS)]
     );
-    tokio::time::sleep(PAST_SDK_DEADLINE).await;
+    expire_held_request().await;
     assert_eq!(
         commit_partition(&state, GROUP, "orders", 1, 7).await,
         ERROR_COORDINATOR_LOAD_IN_PROGRESS,
@@ -936,7 +975,7 @@ async fn given_a_commit_in_doubt_delete_groups_should_wait_until_its_outcome_is_
         ERROR_COORDINATOR_LOAD_IN_PROGRESS,
         "the commit runs past its deadline"
     );
-    tokio::time::sleep(PAST_SDK_DEADLINE).await;
+    expire_held_request().await;
     assert_eq!(
         delete_groups(&state, &[GROUP]).await,
         vec![(GROUP.to_string(), ERROR_COORDINATOR_LOAD_IN_PROGRESS)],
@@ -1029,6 +1068,8 @@ async fn given_a_delete_that_a_delete_in_doubt_kept_from_iggy_its_group_should_t
         delete_groups(&state, &[GROUP]).await,
         vec![(GROUP.to_string(), ERROR_COORDINATOR_LOAD_IN_PROGRESS)]
     );
+    // The second group needs a live connection on another lane throughout
+    // both waits. Advancing its timers ahead of socket I/O can lose it.
     tokio::time::sleep(PAST_SDK_DEADLINE).await;
     assert_eq!(
         delete_groups(&state, &[OTHER]).await,
@@ -1247,6 +1288,60 @@ async fn given_a_member_subscribed_to_one_topic_delete_offsets_should_delete_onl
     assert_eq!(
         delete_offsets(&state, "never-committed", &[("orders", &[0])]).await,
         (ERROR_GROUP_ID_NOT_FOUND, vec![])
+    );
+}
+
+/// The Java consumer sends no heartbeat while it joins. So the joins that a deletion refuses must
+/// keep the member's session, however long Iggy takes to delete.
+#[tokio::test]
+#[serial]
+async fn given_an_offset_deletion_past_a_session_a_member_that_rejoins_should_keep_its_id() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    for topic in ["orders", "audit"] {
+        seed_topic(&server, topic).await;
+    }
+    let relay = PausingRelay::start(&server).await;
+    let state = state_through(&server, &relay).await;
+    let lane = relay.opened();
+    commit(&state, GROUP, "audit", 5).await;
+    assert_eq!(relay.opened(), lane + 1, "the commit lane connected");
+    let orders = subscription(&["orders"]);
+    let first_join = JoinGroupParams {
+        group_id: GROUP,
+        session_timeout_ms: 1_000,
+        protocols: &[("range", &orders)],
+        ..JoinGroupParams::default()
+    };
+    let member_id = join_with(&state, &first_join).await;
+    relay.hold(lane);
+    assert_eq!(
+        delete_offsets(&state, GROUP, &[("audit", &[0])]).await,
+        (ERROR_COORDINATOR_LOAD_IN_PROGRESS, vec![]),
+        "the deletion runs past its deadline"
+    );
+
+    // The deletion refuses the join, because it adds the topic whose offsets the deletion removes.
+    let both = subscription(&["audit", "orders"]);
+    let rejoin = JoinGroupParams {
+        member_id: &member_id,
+        protocols: &[("range", &both)],
+        ..first_join
+    };
+    // Three sessions.
+    for _ in 0..15 {
+        assert_eq!(
+            join_answer(&state, &rejoin).await.0,
+            ERROR_COORDINATOR_LOAD_IN_PROGRESS,
+            "the deletion still runs"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    relay.release(lane);
+
+    assert_eq!(
+        retried(|| join_answer(&state, &rejoin), |(code, _)| *code).await,
+        (ERROR_NONE, member_id)
     );
 }
 

@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! The API keys, versions and error codes that the gateway serves, the state that handlers share,
+//! and the dispatch of one request to its handler.
+
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -46,6 +49,7 @@ use crate::protocol::bounds_guard::{
 };
 use crate::protocol::handlers::api_versions::Advertisement;
 use crate::protocol::handlers::init_producer_id::ProducerIdAllocator;
+use crate::protocol::handlers::topic_config::DEFAULT_MAX_TOPICS_PER_ADMIN_REQUEST;
 use crate::protocol::handlers::{
     alter_configs, api_versions, create_partitions, create_topics, decode_guarded, delete_groups,
     delete_topics, describe_cluster, describe_configs, describe_groups, describe_log_dirs,
@@ -60,7 +64,7 @@ use crate::protocol::sasl::{
 
 pub use iggy_kafka_wire::api::*;
 
-pub const DEFAULT_KAFKA_PORT: u16 = 9093;
+pub(crate) const DEFAULT_KAFKA_PORT: u16 = 9093;
 
 /// Kafka's -1 for an offset or a timestamp that is not known.
 pub(crate) const UNKNOWN_OFFSET: i64 = -1;
@@ -97,6 +101,11 @@ impl HandleOutcome {
     /// # Panics
     ///
     /// Panics when the outcome is [`Self::NoResponse`] or [`Self::Close`].
+    #[expect(
+        clippy::panic,
+        reason = "a test assertion: only tests call it, the `tests/` targets among them, which \
+                  cannot see `#[cfg(test)]` items, and `msg` names what the test expected"
+    )]
     #[must_use]
     pub fn expect_response(self, msg: &str) -> Bytes {
         match self {
@@ -107,20 +116,25 @@ impl HandleOutcome {
         }
     }
 
+    /// Whether this is [`Self::NoResponse`].
     #[must_use]
     pub const fn is_no_response(&self) -> bool {
         matches!(self, Self::NoResponse)
     }
 
+    /// Whether this is [`Self::Close`].
     #[must_use]
     pub const fn is_close(&self) -> bool {
         matches!(self, Self::Close)
     }
 }
 
+/// The endpoint that Metadata and `FindCoordinator` give a client for one broker.
 #[derive(Debug, Clone)]
 pub struct BrokerAdvertise {
+    /// The host name or IP address that clients dial.
     pub host: String,
+    /// The port, as the Kafka wire carries it.
     pub port: i32,
 }
 
@@ -139,6 +153,10 @@ pub const DEFAULT_NODE_ID: u16 = 1;
 /// The first stand-in node id in a replica list: 65536, one past the largest node id a gateway can
 /// take, since `IGGY_KAFKA_NODE_ID` is a `u16`.
 pub const FIRST_STAND_IN_REPLICA: i32 = 1 << 16;
+
+/// The controller that Metadata and `DescribeCluster` name while none is known, as in Kafka. A
+/// Kafka admin client then asks again.
+pub const NO_CONTROLLER_ID: i32 = -1;
 
 /// The gateways that one listener lists in Metadata. A gateway alone lists itself, as node 1.
 #[derive(Debug, Clone)]
@@ -226,16 +244,17 @@ impl Brokers {
             .collect()
     }
 
-    /// `node_id` when this listener lists it, else this gateway, so an answer never names a
-    /// broker it does not list.
+    /// The controller of `placement`, or `None` while none is known, or when this listener does
+    /// not list it: an answer never names a broker that it does not list. This gateway, when it
+    /// lists no other.
     #[must_use]
-    pub fn listed_or_own(&self, node_id: u16) -> i32 {
-        let node_id = i32::from(node_id);
-        if self.peers.iter().any(|(node, _)| *node == node_id) {
-            node_id
-        } else {
-            self.node_id
+    pub fn controller(&self, placement: &Placement) -> Option<i32> {
+        if self.peers.is_empty() {
+            return Some(self.node_id);
         }
+        placement.controller().map(i32::from).filter(|controller| {
+            *controller == self.node_id || self.peers.iter().any(|(node, _)| node == controller)
+        })
     }
 
     /// The endpoint this listener lists for `node_id`, with `own` as this gateway's.
@@ -289,6 +308,8 @@ static SUPPORTED_RANGES: &[ApiVersionRange] = &[
     describe_log_dirs::RANGE,
 ];
 
+/// The API keys and versions that this gateway serves, which `ApiVersions` advertises. Requests
+/// of any other key or version are refused.
 #[must_use]
 pub fn supported_api_ranges() -> &'static [ApiVersionRange] {
     SUPPORTED_RANGES
@@ -304,8 +325,15 @@ pub fn supported_api_ranges() -> &'static [ApiVersionRange] {
 /// lockstep `IggyClient`, so those calls run one at a time across connections. See the README's
 /// "Concurrency ceiling".
 pub struct GatewayState {
+    /// The Iggy bridge that handlers call, `None` when every handler answers with its stub.
     pub bridge: Option<Arc<IggyBridge>>,
+    /// The largest request frame that a connection accepts, in bytes. Sizes the Produce memory cap.
     pub max_frame_size: usize,
+    /// Topics one `CreateTopics`, `CreatePartitions`, `DeleteTopics`, `DescribeConfigs`,
+    /// `AlterConfigs` or `IncrementalAlterConfigs` request can name. A repeated name counts once,
+    /// except in `DeleteTopics`, and `DescribeConfigs` also counts each broker resource. A larger
+    /// request answers `POLICY_VIOLATION` (44) for every resource and changes nothing.
+    pub max_topics_per_admin_request: usize,
     /// Shared across every connection this gateway serves: a producer id has to be unique for
     /// the process, not for the connection that asked for it.
     pub producer_ids: ProducerIdAllocator,
@@ -397,6 +425,9 @@ impl GatewayState {
         )
     }
 
+    /// State for handlers that call `bridge`, with frames of at most `max_frame_size` bytes, producer
+    /// ids of the gateway `instance_id`, and the consumer groups of `groups`. It names this gateway
+    /// [`DEFAULT_NODE_ID`] and a random cluster id until the `with_*` methods set them.
     #[must_use]
     pub fn new(
         bridge: Option<Arc<IggyBridge>>,
@@ -407,6 +438,7 @@ impl GatewayState {
         Self {
             bridge,
             max_frame_size,
+            max_topics_per_admin_request: DEFAULT_MAX_TOPICS_PER_ADMIN_REQUEST,
             producer_ids: ProducerIdAllocator::new(instance_id),
             produce_memory: Arc::new(Semaphore::new(produce_memory_capacity(max_frame_size))),
             produce_large: Arc::new(Semaphore::new(PRODUCE_LARGE)),
@@ -421,6 +453,17 @@ impl GatewayState {
             auto_topic_creation: None,
             coordination: None,
         }
+    }
+
+    /// This state with probe rounds each `interval`, not each [`PROBE_INTERVAL`], for a test that
+    /// tells a record wait from a probe round.
+    ///
+    /// [`PROBE_INTERVAL`]: crate::protocol::probe_board::PROBE_INTERVAL
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_probe_interval(mut self, interval: Duration) -> Self {
+        self.probe_board = ProbeBoard::with_interval(interval);
+        self
     }
 
     /// Who leads each partition now. This gateway leads everything without the coordinator log.
@@ -457,18 +500,10 @@ impl GatewayState {
 
     /// Turns on Kafka's `auto.create.topics.enable` behaviour for `Metadata` when `config` says
     /// so.
-    ///
-    /// # Errors
-    ///
-    /// [`KafkaProtocolError::InvalidConfig`](crate::error::KafkaProtocolError::InvalidConfig)
-    /// when creation is on and `config.partitions` is 0 or over Iggy's per-topic cap.
-    pub fn with_auto_topic_creation(mut self, config: AutoTopicCreationConfig) -> Result<Self> {
-        self.auto_topic_creation = if config.enabled {
-            Some(AutoTopicCreator::new(config.partitions)?)
-        } else {
-            None
-        };
-        Ok(self)
+    #[must_use]
+    pub fn with_auto_topic_creation(mut self, config: AutoTopicCreationConfig) -> Self {
+        self.auto_topic_creation = config.enabled.then(AutoTopicCreator::default);
+        self
     }
 
     /// Cancels the auto topic creations still running and waits up to `deadline` for them to
@@ -494,6 +529,7 @@ impl GatewayState {
         Arc::clone(&self.partition_growth).lock_owned().await
     }
 
+    /// Names `cluster_id`, the id stored in Iggy, in place of the random one.
     #[must_use]
     pub fn with_cluster_id(mut self, cluster_id: ClusterId) -> Self {
         self.cluster_id = cluster_id;
@@ -504,6 +540,15 @@ impl GatewayState {
     #[must_use]
     pub fn with_node_id(mut self, node_id: u16) -> Self {
         self.node_id = i32::from(node_id);
+        self
+    }
+
+    /// Lets one admin request name up to `max_topics` topics, in place of the default 100.
+    /// `GatewayConfig::check_limits` keeps the value of a gateway from 1 to
+    /// `MAX_REQUEST_ELEMENTS`.
+    #[must_use]
+    pub const fn with_max_topics_per_admin_request(mut self, max_topics: usize) -> Self {
+        self.max_topics_per_admin_request = max_topics;
         self
     }
 
@@ -556,6 +601,9 @@ pub struct ConnectionState {
     client_host: StrBytes,
     /// Keys the Produce session of a producer without a producer id that this gateway gave out.
     id: ConnectionId,
+    /// The record watches that this connection's Fetches can start. See
+    /// [`IggyBridge::record_watches_per_connection`].
+    record_watch_shares: OnceLock<Arc<Semaphore>>,
 }
 
 /// A Kafka connection's number, unique in the process.
@@ -603,7 +651,7 @@ impl ConnectionState {
     /// into its frame, and a group member keeps the id for as long as it stays in the group.
     pub fn note_client_id(&self, client_id: Option<&str>) {
         if let Some(client_id) = client_id.filter(|client_id| !client_id.is_empty()) {
-            self.client_id.get_or_init(|| {
+            let _: &StrBytes = self.client_id.get_or_init(|| {
                 let end = client_id.floor_char_boundary(MAX_CLIENT_ID_BYTES);
                 StrBytes::from_string(client_id[..end].to_owned())
             });
@@ -629,6 +677,12 @@ impl ConnectionState {
 
     pub(crate) const fn id(&self) -> u64 {
         self.id.0
+    }
+
+    /// The record watches that this connection's Fetches can start, `limit` at first.
+    pub(crate) fn record_watch_shares(&self, limit: usize) -> &Arc<Semaphore> {
+        self.record_watch_shares
+            .get_or_init(|| Arc::new(Semaphore::new(limit)))
     }
 
     pub(crate) fn note_heartbeat(&self, member: GroupMember) {
@@ -700,6 +754,7 @@ pub async fn handle_connection_request(
     dispatch(state, connection, principal, api_key, api_version, body).await
 }
 
+/// Whether this gateway serves `api_version` of `api_key`: the version firewall.
 #[must_use]
 pub fn is_supported_version(api_key: i16, api_version: i16) -> bool {
     SUPPORTED_RANGES
@@ -975,6 +1030,10 @@ pub fn encode_error_for_key(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names from one step to the next"
+)]
 mod tests {
     use iggy_kafka_wire::bounds_guard::guarded_range;
 
@@ -1013,6 +1072,40 @@ mod tests {
                 guarded.min_version,
                 guarded.max_version
             );
+        }
+    }
+
+    #[test]
+    fn given_the_owners_of_the_log_when_naming_the_controller_should_name_only_a_listed_one() {
+        let endpoint = BrokerAdvertise {
+            host: "gateway-1.example".to_string(),
+            port: 9092,
+        };
+        let listing = Brokers {
+            node_id: 2,
+            peers: vec![(1, endpoint)],
+        };
+        let owned_by = |owner| Placement::with_owners(2, owner, vec![owner]);
+        assert_eq!(listing.controller(&owned_by(Some(1))), Some(1));
+        assert_eq!(listing.controller(&owned_by(Some(2))), Some(2));
+        assert_eq!(listing.controller(&owned_by(None)), None);
+        assert_eq!(
+            listing.controller(&owned_by(Some(3))),
+            None,
+            "the list lacks it"
+        );
+        assert_eq!(
+            listing.controller(&Placement::alone(2)),
+            Some(2),
+            "without the coordinator log"
+        );
+
+        let alone = Brokers {
+            node_id: 2,
+            peers: Vec::new(),
+        };
+        for owner in [None, Some(1), Some(2)] {
+            assert_eq!(alone.controller(&owned_by(owner)), Some(2), "{owner:?}");
         }
     }
 

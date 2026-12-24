@@ -15,26 +15,83 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::placement_plan::PlacementContext;
 use iggy_binary_protocol::primitives::cluster::{WireObserverRole, WireReachability};
+use iggy_common::StorageIncarnation;
+
+/// Which voters of a target metadata configuration answered a probe.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TargetVoters {
+    /// Voters that can enter the target now.
+    pub confirmed: u32,
+    /// Restarted learners that answered, but count only once other target
+    /// voters answer too.
+    pub waiting: u32,
+}
+
+impl TargetVoters {
+    /// Voters that can all enter the target now.
+    #[must_use]
+    pub const fn ready(confirmed: u32) -> Self {
+        Self {
+            confirmed,
+            waiting: 0,
+        }
+    }
+}
+
+/// Result of a completed metadata target voter probe on shard 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetadataTargetProbe {
+    /// Active metadata transition operation id when the probe ran, if any.
+    pub operation_id: Option<u64>,
+    /// Bitmask of target voters probed.
+    pub target_mask: u32,
+    /// Cluster membership revision when the probe completed.
+    pub revision: u64,
+    /// Metadata consensus view when the probe completed.
+    pub view: u32,
+    /// Target voters that answered.
+    pub voters: TargetVoters,
+}
 
 /// What shard 0 of a node observes of the metadata group, for the membership
 /// reads. Node local, never replicated, built on demand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterEvidence {
+    /// The cluster id of the metadata group, 0 on a node without consensus.
     pub cluster_id: u128,
     /// The node that observed.
     pub observer: u8,
+    /// The role of the observer in the metadata group, as it sees it.
     pub observer_role: WireObserverRole,
+    /// The metadata view the observation belongs to.
     pub metadata_view: u32,
+    /// The epoch of the metadata group configuration.
     pub configuration_epoch: u64,
+    /// One entry per node the observer has evidence of. Only the primary
+    /// observes its peers. Any other observer lists only itself, and a node
+    /// without consensus lists none.
     pub nodes: Vec<NodeEvidence>,
+    /// Activation generation, node slot and disk whose readiness is outstanding.
+    pub activation_readiness_blocker: Option<(u64, u8, StorageIncarnation)>,
+    /// Placement data from the shard that owns metadata consensus.
+    pub placement: Option<Box<PlacementContext>>,
+    /// Last completed probe of each metadata target on shard 0.
+    pub metadata_target_probes: Vec<MetadataTargetProbe>,
 }
 
 /// What the observer saw of one node in `metadata_view`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NodeEvidence {
+    /// The node this evidence is about.
     pub node: u8,
+    /// Whether the observer reaches the node: reachable only on fresh
+    /// evidence of the observed view, unknown on stale or missing evidence.
     pub reachability: WireReachability,
+    /// Whether the node reported itself ready and the observer reaches it.
+    /// Always false in the entry that an observer without peer observations
+    /// lists for itself.
     pub ready: bool,
     /// `NO_ANSWER_AGE` without an answer in the observed view.
     pub answer_age_us: u64,
@@ -70,6 +127,9 @@ mod tests {
                 seen(2, WireReachability::Unknown, 900),
                 seen(0, WireReachability::Reachable, 10),
             ],
+            activation_readiness_blocker: None,
+            placement: None,
+            metadata_target_probes: Vec::new(),
         };
 
         assert_eq!(

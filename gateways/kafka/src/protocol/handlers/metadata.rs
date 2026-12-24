@@ -38,14 +38,14 @@ use crate::protocol::api::{
     API_KEY_METADATA, ApiVersionRange, BrokerAdvertise, Brokers, ConnectionState, DEFAULT_NODE_ID,
     ERROR_INVALID_TOPIC_EXCEPTION, ERROR_NONE, ERROR_REQUEST_TIMED_OUT,
     ERROR_TOPIC_AUTHORIZATION_FAILED, ERROR_UNKNOWN_TOPIC_OR_PARTITION, GatewayState,
-    HandleOutcome, REQUEST_DEADLINE, is_supported_version, supported_max_version,
+    HandleOutcome, NO_CONTROLLER_ID, REQUEST_DEADLINE, is_supported_version, supported_max_version,
 };
 use crate::protocol::auto_topic_creation::is_internal_topic_name;
 use crate::protocol::bounds_guard::validate_metadata_shape;
 use crate::protocol::dedup::dedup_first_seen;
 use crate::protocol::handlers::{decode_metadata_guarded, encode_message, respond_or_close};
 
-pub const RANGE: ApiVersionRange = ApiVersionRange {
+pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
     api_key: API_KEY_METADATA,
     min_version: 0,
     max_version: 9,
@@ -58,6 +58,11 @@ pub const RANGE: ApiVersionRange = ApiVersionRange {
 /// benchmark if it proves too high or too low in practice.
 const BLOCKING_ENCODE_REPLICA_THRESHOLD: u64 = 20_000;
 
+/// Answers one `Metadata` request: the brokers of this listener, and the named topics or all of
+/// them.
+///
+/// With auto topic creation on, and allowed by the request, it starts creating each missing topic,
+/// which a `principal` without Iggy's `manage_topics` is refused.
 pub async fn handle(
     state: &GatewayState,
     connection: &ConnectionState,
@@ -602,7 +607,9 @@ fn encode_real_response(
     let resp = MetadataResponse::default()
         .with_brokers(response_brokers(broker, brokers, placement))
         .with_cluster_id(Some(StrBytes::from_string(cluster_id.to_string())))
-        .with_controller_id(BrokerId(brokers.listed_or_own(placement.controller())))
+        .with_controller_id(BrokerId(
+            brokers.controller(placement).unwrap_or(NO_CONTROLLER_ID),
+        ))
         .with_topics(response_topics);
 
     encode_message(&resp, response_version, 256)
@@ -689,6 +696,11 @@ fn decode_requested_topics(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use kafka_protocol::protocol::Decodable;
     use tokio_util::sync::CancellationToken;
@@ -844,11 +856,7 @@ mod tests {
             0,
             GroupCoordinator::new(GroupCoordinatorConfig::default(), CancellationToken::new()),
         )
-        .with_auto_topic_creation(AutoTopicCreationConfig {
-            enabled: true,
-            partitions: 1,
-        })
-        .expect("a valid partition count");
+        .with_auto_topic_creation(AutoTopicCreationConfig { enabled: true });
         let body = Bytes::from_static(&[
             0x00, 0x00, 0x00, 0x01, // one topic
             0x00, 0x06, b'o', b'r', b'd', b'e', b'r', b's',
@@ -1152,7 +1160,7 @@ mod tests {
         let owners = (0..crate::coordinator::PARTITIONS)
             .map(|partition| Some(if partition % 2 == 0 { 1 } else { 2 }))
             .collect();
-        let placement = Placement::with_owners(2, owners);
+        let placement = Placement::with_owners(2, Some(1), owners);
         let results = [topic_result("orders", ERROR_NONE, 32)];
         let version = RANGE.max_version;
         let mut body = encode_real_response(
@@ -1175,6 +1183,37 @@ mod tests {
         for partition in &response.topics[0].partitions {
             assert_eq!(partition.leader_id, BrokerId(2));
             assert_eq!(partition.replica_nodes, vec![BrokerId(2)]);
+        }
+    }
+
+    /// A gateway that names itself instead gets topic changes that the controller also gets.
+    #[test]
+    fn given_no_known_controller_when_answering_should_name_none() {
+        let endpoint = |node: i32| BrokerAdvertise {
+            host: format!("gateway-{node}.example"),
+            port: 9092,
+        };
+        let brokers = Brokers {
+            node_id: 2,
+            peers: vec![(1, endpoint(1))],
+        };
+        let owners = vec![None; crate::coordinator::PARTITIONS as usize];
+        // The field starts at v1.
+        for version in 1..=RANGE.max_version {
+            let mut body = encode_real_response(
+                version,
+                &[topic_result("orders", ERROR_NONE, 1)],
+                &endpoint(2),
+                &brokers,
+                &ClusterId::random(),
+                &Placement::with_owners(2, None, owners.clone()),
+            )
+            .expect("encode");
+            let response =
+                MetadataResponse::decode(&mut body, version).expect("a Metadata response");
+            assert_eq!(response.controller_id, BrokerId(-1), "v{version}");
+            assert_eq!(response.brokers.len(), 1, "v{version}");
+            assert_eq!(response.brokers[0].node_id, BrokerId(2), "v{version}");
         }
     }
 }

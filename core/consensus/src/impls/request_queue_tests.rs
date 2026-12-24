@@ -26,6 +26,14 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 fn make_request(client: u128, request_num: u64) -> Message<RoutedRequestHeader> {
+    request_for(client, request_num, Operation::SendMessages)
+}
+
+fn request_for(
+    client: u128,
+    request_num: u64,
+    operation: Operation,
+) -> Message<RoutedRequestHeader> {
     let header_size = std::mem::size_of::<RoutedRequestHeader>();
     let mut msg = Message::<RoutedRequestHeader>::new(header_size);
     let header = bytemuck::checked::try_from_bytes_mut::<RoutedRequestHeader>(
@@ -37,10 +45,49 @@ fn make_request(client: u128, request_num: u64) -> Message<RoutedRequestHeader> 
         client,
         session: 1,
         request: request_num,
-        operation: Operation::SendMessages,
+        operation,
         ..RoutedRequestHeader::default()
     };
     msg
+}
+
+#[test]
+fn given_queued_commands_when_the_queue_changes_should_count_only_pending_commands() {
+    let mut pipeline = LocalPipeline::with_capacities(1, 3);
+    let command =
+        |client| RequestEntry::new(request_for(client, 1, Operation::StateMachineCommand));
+    pipeline
+        .push_request(RequestEntry::new(make_request(1, 1)))
+        .unwrap();
+    assert!(!pipeline.has_queued_commands());
+    pipeline.push_request(command(2)).unwrap();
+    pipeline.push_request(command(3)).unwrap();
+    assert!(pipeline.push_request(command(4)).is_err());
+    assert_eq!(pipeline.queued_command_count(), 2);
+    assert!(pipeline.has_queued_commands());
+    pipeline.retain_requests(|request| request.message.header().client != 2);
+    assert_eq!(pipeline.queued_command_count(), 1);
+    assert!(pipeline.has_queued_commands());
+    assert!(pipeline.pop_request().is_some());
+    assert!(pipeline.has_queued_commands());
+    assert!(pipeline.pop_request().is_some());
+    assert!(!pipeline.has_queued_commands());
+    pipeline.push_request(command(5)).unwrap();
+    pipeline.clear_request_queue();
+    assert!(!pipeline.has_queued_commands());
+    pipeline
+        .push_request(RequestEntry::new(make_request(6, 1)))
+        .unwrap();
+    *pipeline
+        .last_request_mut(|_| true)
+        .expect("one parked request") = command(7);
+    assert_eq!(pipeline.queued_commands.get(), Some(1));
+    assert!(pipeline.has_queued_commands());
+    *pipeline.last_request_mut(|_| true).expect("one command") =
+        RequestEntry::new(make_request(8, 1));
+    assert_eq!(pipeline.queued_commands.get(), Some(0));
+    pipeline.clear();
+    assert!(!pipeline.has_queued_commands());
 }
 
 #[test]
@@ -458,11 +505,13 @@ fn given_two_queued_requests_of_one_client_when_updating_should_reach_the_newest
             .push_request(RequestEntry::new(make_request(client, request)))
             .expect("room in the request queue");
     }
-    let newest = pipeline
+    let mut newest = pipeline
         .last_request_mut(|entry| entry.message.header().client == 1)
         .expect("client 1 queued requests");
     assert_eq!(newest.message.header().request, 2);
     newest.received_at = STAMP;
+    drop(newest);
+    assert_eq!(pipeline.queued_commands.get(), Some(0));
 
     let stamps: Vec<u64> = pipeline
         .pending_requests()
@@ -523,7 +572,7 @@ fn given_a_queued_subscriber_when_promoted_should_hand_its_sender_to_the_prepare
     drop(queued);
 
     assert!(prepare.has_reply_sender());
-    prepare
+    let _: Option<()> = prepare
         .take_reply_sender()
         .expect("the prepare holds the sender")
         .send(Message::<ReplyHeader>::new(size_of::<ReplyHeader>()))
@@ -546,30 +595,6 @@ fn given_a_parked_request_when_measuring_its_wait_should_saturate_at_zero() {
     }
 }
 
-#[test]
-fn given_a_prepare_message_when_pushing_it_should_queue_its_header() {
-    const OP: u64 = 7;
-    const CHECKSUM: u128 = 9;
-    let mut pipeline = LocalPipeline::new();
-    pipeline.push_message(
-        Message::<PrepareHeader>::new(size_of::<PrepareHeader>()).transmute_header(|_, header| {
-            *header = PrepareHeader {
-                command: Command::Prepare,
-                size: u32::try_from(size_of::<PrepareHeader>()).unwrap(),
-                op: OP,
-                checksum: CHECKSUM,
-                ..PrepareHeader::default()
-            };
-        }),
-    );
-    assert_eq!(
-        pipeline
-            .prepare_head()
-            .map(|entry| (entry.header.op, entry.header.checksum)),
-        Some((OP, CHECKSUM))
-    );
-}
-
 /// Acks land on the entry the pipeline holds for their op.
 #[test]
 fn given_queued_prepares_when_acking_by_op_should_update_that_entry_in_place() {
@@ -582,8 +607,11 @@ fn given_queued_prepares_when_acking_by_op_should_update_that_entry_in_place() {
         }));
     }
 
-    pipeline.prepare_head_mut().expect("the head").add_ack(1);
-    pipeline
+    let _: usize = pipeline
+        .message_by_op_mut(HEAD)
+        .expect("the head")
+        .add_ack(1);
+    let _: usize = pipeline
         .message_by_op_mut(HEAD + 1)
         .expect("the tail")
         .add_ack(2);
@@ -679,7 +707,7 @@ fn given_queued_requests_when_a_view_change_starts_should_drop_them_and_keep_the
     });
 
     // Replica 1 already left view 1, so the primary joins its vote.
-    let _ = consensus.handle_start_view_change(
+    let _: Vec<VsrAction> = consensus.handle_start_view_change(
         PlaneKind::Metadata,
         test_bus::make_start_view_change(2, 1).header(),
     );

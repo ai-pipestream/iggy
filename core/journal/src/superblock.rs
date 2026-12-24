@@ -40,19 +40,16 @@
 //! `parent_checksum` an N-copy in-place quorum variant would need, so that
 //! migration stays contained to a second `impl SuperblockStore`.
 
-// Every future here drives compio single-threaded file I/O and is `!Send` by
-// construction, like the sibling `FileStorage`/`PrepareJournal`.
-#![allow(clippy::future_not_send)]
-
 use std::cell::Cell;
 use std::hash::Hasher;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use compio::io::{AsyncReadAtExt, AsyncWriteAtExt};
+use compio::io::AsyncReadAtExt;
 use server_common::fatal::NoteDescriptorExhaustion;
 
-use crate::prepare_journal::{TmpFileGuard, sweep_tmp_files};
+use crate::durable_storage::{DiskStorage, DurableFile, DurableStorage};
+use crate::temporary_files::{TmpFileGuard, sweep_tmp_files};
 use futures::lock::Mutex;
 use std::sync::Arc;
 use twox_hash::XxHash3_64;
@@ -116,7 +113,10 @@ pub enum SuperblockContents {
     /// copy, or one clean record beside a copy that does not verify, whose lost
     /// `sequence` may have been the newer. `version` names an unrecognized format
     /// version when that was the cause (a downgrade). Never "fresh".
-    Unreadable { version: Option<u16> },
+    Unreadable {
+        /// The unrecognized format version, when that was the cause.
+        version: Option<u16>,
+    },
 }
 
 /// A durable store for a single small record.
@@ -220,7 +220,11 @@ impl PingPongSuperblock {
         dir: impl Into<PathBuf>,
     ) -> io::Result<(Self, SuperblockContents)> {
         let dir = dir.into();
-        sweep_tmp_files(&[FILE_A, FILE_B].map(|name| dir.join(format!("{name}.tmp")))).await;
+        sweep_tmp_files(
+            &DiskStorage::default(),
+            &[FILE_A, FILE_B].map(|name| dir.join(format!("{name}.tmp"))),
+        )
+        .await;
         let slot_a = read_slot(&dir.join(FILE_A)).await?;
         let slot_b = read_slot(&dir.join(FILE_B)).await?;
         let seq_a = sequence_of(&slot_a);
@@ -545,15 +549,15 @@ async fn atomic_replace(
     bytes: Vec<u8>,
     gate: &Arc<Mutex<()>>,
 ) -> io::Result<()> {
+    let storage = DiskStorage::default();
     let (mut tmp, guard) =
-        TmpFileGuard::create(&dir.join(format!("{file_name}.tmp")), gate).await?;
+        TmpFileGuard::create(&storage, &dir.join(format!("{file_name}.tmp")), gate).await?;
     let final_path = dir.join(file_name);
 
     let prepared = async {
-        let (result, _buf) = tmp.write_all_at(bytes, 0).await.into();
-        result?;
-        tmp.sync_all().await?;
-        compio::fs::rename(guard.path(), &final_path).await
+        tmp.write(0, bytes).await?;
+        tmp.sync().await?;
+        storage.rename(guard.path(), &final_path).await
     }
     .await;
     if let Err(error) = prepared {
@@ -562,14 +566,14 @@ async fn atomic_replace(
     }
     guard.defuse();
 
-    let dir_file = compio::fs::File::open(dir)
-        .await
-        .note_descriptor_exhaustion(|| format!("opening directory {}", dir.display()))?;
-    dir_file.sync_all().await?;
-    Ok(())
+    storage.sync_directory(dir).await
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names for each step of a scenario"
+)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
@@ -812,7 +816,7 @@ mod tests {
         // Polling both together parks the first on its `atomic_replace` await
         // holding the writer flag, so the second trips the assert on the same poll.
         let (first, second) = futures::future::join(sb.write(b"first"), sb.write(b"second")).await;
-        let _ = (first, second);
+        drop((first, second));
     }
 
     // A dropped write future must not latch the tripwire: the flag is a

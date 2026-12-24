@@ -40,7 +40,9 @@ async fn given_scheduled_transfer_when_repair_catches_up_should_cancel_only_caug
         );
         partition.transfer_rearm = Some(partitions::state_transfer::PendingTransferRearm {
             peer: 0,
-            after_ticks: u32::from(repair_finished),
+            retry_at: u64::from(repair_finished) + 1,
+            priority: false,
+            slot_deferred: false,
         });
         partition.set_repair(repair_finished.then_some(partitions::RepairSession {
             nonce: 1,
@@ -118,6 +120,7 @@ async fn given_paused_walk_with_resident_next_op_when_stall_rounds_pass_should_k
     primary.set_view(REPAIR_VIEW);
     primary.set_log_view(REPAIR_VIEW);
     primary.init();
+    primary.mark_superblock_durable(REPAIR_VIEW, REPAIR_VIEW);
     let mut origin: IggyPartition<_, HeldSuperblock> = IggyPartition::with_in_memory_storage(
         Arc::new(PartitionStats::default()),
         primary,
@@ -180,6 +183,7 @@ async fn given_held_suffix_head_above_commit_point_when_peer_stays_silent_should
     primary.set_view(REPAIR_VIEW);
     primary.set_log_view(REPAIR_VIEW);
     primary.init();
+    primary.mark_superblock_durable(REPAIR_VIEW, REPAIR_VIEW);
     let mut origin: IggyPartition<_, HeldSuperblock> = IggyPartition::with_in_memory_storage(
         Arc::new(PartitionStats::default()),
         primary,
@@ -416,7 +420,9 @@ async fn given_ring_that_cannot_convert_when_ring_is_spent_should_never_arm_a_tr
         if replica != REPAIR_PRIMARY {
             partition.transfer_rearm = Some(partitions::state_transfer::PendingTransferRearm {
                 peer: REPAIR_PRIMARY,
-                after_ticks: REARM_BACKOFF_TICKS,
+                retry_at: u64::from(REARM_BACKOFF_TICKS) + 1,
+                priority: false,
+                slot_deferred: false,
             });
         }
         owner.plane.partitions().insert(namespace, partition);
@@ -864,6 +870,8 @@ async fn given_a_running_reuse_scan_when_the_pull_progresses_should_request_noth
         index_staging: PathBuf::new(),
         checksum: 0,
         linked: false,
+        gap_start: None,
+        holds_placed: false,
     };
     let mut scanned = ReuseScanned::default();
     scanned.reused.push((0, adopted));
@@ -896,7 +904,9 @@ async fn given_transfer_that_cannot_take_over_when_ring_is_spent_should_rotate_i
         ("a scheduled re-arm", LAGGING_COMMIT_MAX, |partition| {
             partition.transfer_rearm = Some(partitions::state_transfer::PendingTransferRearm {
                 peer: REPAIR_PRIMARY,
-                after_ticks: REARM_BACKOFF_TICKS,
+                retry_at: u64::from(REARM_BACKOFF_TICKS) + 1,
+                priority: false,
+                slot_deferred: false,
             });
         }),
         ("a transfer stage", LAGGING_COMMIT_MAX, |partition| {
@@ -1033,7 +1043,6 @@ async fn given_more_spent_rings_than_transfer_slots_when_one_sweep_spends_them_s
 
 /// A lagging replica of a tiered topic, its node's store state set as
 /// given, armed for a transfer against the primary.
-#[allow(clippy::future_not_send)]
 async fn arm_transfer_with_store(
     tiered: bool,
     store_usable: bool,
@@ -1264,7 +1273,9 @@ async fn given_scheduled_re_arm_when_stall_rounds_run_every_tick_should_arm_tran
     let mut backup = repairing_backup(&bus, namespace, LAGGING_COMMIT_MIN, LAGGING_COMMIT_MAX);
     backup.transfer_rearm = Some(partitions::state_transfer::PendingTransferRearm {
         peer: REPAIR_PRIMARY,
-        after_ticks: REARM_BACKOFF_TICKS,
+        retry_at: u64::from(REARM_BACKOFF_TICKS) + 1,
+        priority: false,
+        slot_deferred: false,
     });
     owner.plane.partitions().insert(namespace, backup);
 
@@ -1405,7 +1416,6 @@ fn scanning_receiver() -> ScanningReceiver {
     }
 }
 
-#[allow(clippy::future_not_send)]
 async fn settle_transfer_spill(owner: &IoTestShard, namespace: IggyNamespace) {
     const TURNS_MAX: usize = 1024;
     for _ in 0..TURNS_MAX {

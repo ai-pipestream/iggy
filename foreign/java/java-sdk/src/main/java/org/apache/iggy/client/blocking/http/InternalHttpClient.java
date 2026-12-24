@@ -19,9 +19,11 @@
 
 package org.apache.iggy.client.blocking.http;
 
+import org.apache.hc.client5.http.classic.ExecChain;
 import org.apache.hc.client5.http.classic.methods.HttpUriRequestBase;
 import org.apache.hc.client5.http.config.ConnectionConfig;
 import org.apache.hc.client5.http.config.RequestConfig;
+import org.apache.hc.client5.http.impl.ChainElement;
 import org.apache.hc.client5.http.impl.DefaultHttpRequestRetryStrategy;
 import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
 import org.apache.hc.client5.http.impl.classic.HttpClients;
@@ -30,6 +32,7 @@ import org.apache.hc.client5.http.protocol.HttpClientContext;
 import org.apache.hc.client5.http.ssl.DefaultClientTlsStrategy;
 import org.apache.hc.core5.http.ClassicHttpRequest;
 import org.apache.hc.core5.http.ClassicHttpResponse;
+import org.apache.hc.core5.http.ContentType;
 import org.apache.hc.core5.http.HttpEntity;
 import org.apache.hc.core5.http.HttpException;
 import org.apache.hc.core5.http.HttpRequest;
@@ -51,6 +54,7 @@ import org.apache.hc.core5.util.TimeValue;
 import org.apache.hc.core5.util.Timeout;
 import org.apache.iggy.exception.IggyClientException;
 import org.apache.iggy.exception.IggyConnectionException;
+import org.apache.iggy.exception.IggyEmptyResponseException;
 import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyException;
 import org.apache.iggy.exception.IggyInvalidArgumentException;
@@ -62,13 +66,17 @@ import org.apache.iggy.exception.IggyTlsException;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.partition.PartitionContext;
+import org.apache.iggy.serde.CommandCode;
+import org.apache.iggy.system.Snapshot;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import tools.jackson.core.JacksonException;
 import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.JavaType;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectReader;
 import tools.jackson.databind.node.ObjectNode;
 
 import java.io.ByteArrayOutputStream;
@@ -104,8 +112,17 @@ final class InternalHttpClient implements Closeable {
 
     private static final String AUTHORIZATION = "Authorization";
     private static final String UNCERTAIN_ATTEMPT = "iggy.uncertain-attempt";
+    private static final String WRITE_RETRY = "iggy.write-retry";
     private static final String ATTEMPTED = "iggy.attempted";
     private static final String AUTO_COMMIT = "auto_commit";
+    private static final String SNAPSHOT_RESPONSE = "iggy.snapshot-response";
+    private static final ContentType SNAPSHOT_TYPE = ContentType.create("application/zip");
+    private static final int MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024;
+    private static final int MAX_ERROR_BYTES = 64 * 1024;
+    private static final ObjectReader SEGMENT_DELETE_ERRORS = ObjectMapperFactory.getInstance()
+            .reader(
+                    DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY,
+                    DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     private static final Set<IggyErrorCode> SETTLED_REFUSALS = EnumSet.of(
             IggyErrorCode.HISTORY_UNAVAILABLE,
             IggyErrorCode.LIFECYCLE_BUSY,
@@ -130,6 +147,7 @@ final class InternalHttpClient implements Closeable {
     private final String url;
     private final ObjectMapper objectMapper = ObjectMapperFactory.getInstance();
     private final CloseableHttpClient httpClient;
+    private final RequestConfig noRedirects;
     private final CloseableHttpClient deferredHttpClient;
     private final ScheduledThreadPoolExecutor deadlines = createDeadlineTimer();
     private final AtomicInteger pendingDeferred = new AtomicInteger();
@@ -147,12 +165,15 @@ final class InternalHttpClient implements Closeable {
             Optional<File> tlsCertificate) {
         UrlValidator.validateHttpUrl(url);
         this.url = url;
-        this.httpClient = createHttpClient(connectionTimeout, requestTimeout, tlsCertificate);
+        var requestConfig = RequestConfig.custom();
+        requestTimeout.ifPresent(timeout -> requestConfig.setResponseTimeout(Timeout.of(timeout)));
+        this.httpClient = createHttpClient(connectionTimeout, requestConfig.build(), tlsCertificate);
+        this.noRedirects = requestConfig.setRedirectsEnabled(false).build();
         this.deferredHttpClient = createDeferredHttpClient(connectionTimeout, tlsCertificate);
     }
 
     private static CloseableHttpClient createHttpClient(
-            Optional<Duration> connectionTimeout, Optional<Duration> requestTimeout, Optional<File> tlsCertificate) {
+            Optional<Duration> connectionTimeout, RequestConfig requestConfig, Optional<File> tlsCertificate) {
         var connectionConfigBuilder = ConnectionConfig.custom();
         connectionTimeout.ifPresent(timeout -> connectionConfigBuilder.setConnectTimeout(Timeout.of(timeout)));
 
@@ -161,14 +182,13 @@ final class InternalHttpClient implements Closeable {
 
         applyTlsCertificate(connectionManagerBuilder, tlsCertificate);
 
-        var requestConfigBuilder = RequestConfig.custom();
-        requestTimeout.ifPresent(timeout -> requestConfigBuilder.setResponseTimeout(Timeout.of(timeout)));
-
         return HttpClients.custom()
                 .setConnectionManager(connectionManagerBuilder.build())
-                .setDefaultRequestConfig(requestConfigBuilder.build())
+                .setDefaultRequestConfig(requestConfig)
                 .setRequestExecutor(new AttemptRecordingExecutor())
                 .setRetryStrategy(new UncertainAttempts())
+                .addExecInterceptorAfter(
+                        ChainElement.RETRY.name(), SNAPSHOT_RESPONSE, InternalHttpClient::boundSnapshot)
                 .build();
     }
 
@@ -388,21 +408,28 @@ final class InternalHttpClient implements Closeable {
 
     /** A proxy or a failing peer can answer with a body that is no Iggy error, such as an HTML 503 page. */
     private IggyException errorResponse(int status, byte[] body) {
-        String unreadable = "HTTP " + status + " response carries no Iggy error";
         JsonNode error;
         try {
             error = objectMapper.readTree(body);
         } catch (JacksonException parseFailure) {
-            return new IggyMalformedResponseException(unreadable, parseFailure);
+            return new IggyMalformedResponseException(missingError(status), parseFailure);
         }
+        return errorResponse(status, error);
+    }
+
+    private static IggyException errorResponse(int status, JsonNode error) {
         if (!(error instanceof ObjectNode)) {
-            return new IggyMalformedResponseException(unreadable);
+            return new IggyMalformedResponseException(missingError(status));
         }
         return IggyServerException.fromHttpResponse(
                 textOrNull(error, "id"),
                 textOrNull(error, "code"),
                 textOrNull(error, "reason"),
                 textOrNull(error, "field"));
+    }
+
+    private static String missingError(int status) {
+        return "HTTP " + status + " response carries no Iggy error";
     }
 
     private static String textOrNull(JsonNode node, String field) {
@@ -456,6 +483,62 @@ final class InternalHttpClient implements Closeable {
         });
     }
 
+    enum WriteRetry {
+        NEVER,
+        ON_429_OR_503
+    }
+
+    /** A lost reply leaves both deletes uncertain. Repeating a segment delete can remove the next sealed segments. */
+    void executeUnrepeatable(ClassicHttpRequest request, WriteRetry retry) {
+        var context = HttpClientContext.create();
+        context.setAttribute(WRITE_RETRY, retry);
+        if (retry == WriteRetry.NEVER) {
+            context.setRequestConfig(noRedirects);
+        }
+        executeRequest(request, context, response -> {
+            int status = response.getCode();
+            try {
+                if (retry == WriteRetry.NEVER && !isSuccessful(status)) {
+                    throw segmentDeleteError(response);
+                }
+                handleErrorResponse(response);
+                return "";
+            } catch (IggyException failure) {
+                if (status == HttpStatus.SC_SERVICE_UNAVAILABLE) {
+                    throw retry == WriteRetry.NEVER ? segmentDeleteUnavailable(failure) : failure;
+                }
+                throw status >= HttpStatus.SC_SERVER_ERROR ? deferredFailure(true, failure) : failure;
+            }
+        });
+    }
+
+    private static IggyException segmentDeleteError(ClassicHttpResponse response) throws IOException {
+        try {
+            var body = readErrorBody(response.getEntity(), MAX_ERROR_BYTES, "Segment delete");
+            return errorResponse(response.getCode(), SEGMENT_DELETE_ERRORS.readTree(body));
+        } catch (JacksonException invalid) {
+            return new IggyMalformedResponseException(missingError(response.getCode()), invalid);
+        } catch (IOException | IggyMalformedResponseException unread) {
+            ((ModalCloseable) response).close(CloseMode.IMMEDIATE);
+            throw unread;
+        }
+    }
+
+    private static IggyException segmentDeleteUnavailable(IggyException failure) {
+        if (failure instanceof IggyServerException error) {
+            var code = error.getErrorCode();
+            if (code == IggyErrorCode.TRANSIENT_NOT_COMMITTED) {
+                return error;
+            }
+            // Refusals such as server_busy carry the admission result in the numeric id.
+            var id = error.getErrorId().map(IggyErrorCode::fromString).orElse(code);
+            if (id == IggyErrorCode.TRANSIENT_NOT_ACCEPTED) {
+                return code == id ? error : deferredFailure(false, error);
+            }
+        }
+        return deferredFailure(true, failure);
+    }
+
     public <T> Optional<T> executeWithOptionalResponse(ClassicHttpRequest request, Class<T> clazz) {
         return executeWithOptionalResponse(request, objectMapper.constructType(clazz));
     }
@@ -474,6 +557,47 @@ final class InternalHttpClient implements Closeable {
             handleErrorResponse(response);
             return new String(response.getEntity().getContent().readAllBytes());
         });
+    }
+
+    Snapshot executeSnapshot(ClassicHttpRequest request) {
+        return executeSnapshot(request, MAX_SNAPSHOT_BYTES);
+    }
+
+    Snapshot executeSnapshot(ClassicHttpRequest request, int maxBodyBytes) {
+        var context = HttpClientContext.create();
+        var snapshot = new SnapshotResponse(maxBodyBytes);
+        context.setAttribute(SNAPSHOT_RESPONSE, snapshot);
+        try {
+            // The snapshot POST is a read, even when an earlier attempt received a 503.
+            return httpClient.execute(request, context, response -> {
+                if (response.getCode() != HttpStatus.SC_OK) {
+                    throw errorResponse(response.getCode(), snapshot.errorBody);
+                }
+                return snapshot.archive;
+            });
+        } catch (IOException e) {
+            throw new IggyConnectionException("HTTP request failed", e);
+        }
+    }
+
+    private static ClassicHttpResponse boundSnapshot(ClassicHttpRequest request, ExecChain.Scope scope, ExecChain chain)
+            throws IOException, HttpException {
+        var snapshot = (SnapshotResponse) scope.clientContext.getAttribute(SNAPSHOT_RESPONSE);
+        if (snapshot == null) {
+            return chain.proceed(request, scope);
+        }
+
+        // The retry and redirect handlers close intermediate responses before the final handler runs.
+        snapshot.errorBody = null;
+        var response = chain.proceed(request, scope);
+        try {
+            snapshot.read(response);
+            response.setEntity(null);
+        } catch (IOException | RuntimeException | Error unread) {
+            ((ModalCloseable) response).close(CloseMode.IMMEDIATE);
+            throw unread;
+        }
+        return response;
     }
 
     private static CloseableHttpClient createDeferredHttpClient(
@@ -505,13 +629,18 @@ final class InternalHttpClient implements Closeable {
     }
 
     private <T> T executeRequest(ClassicHttpRequest request, HttpClientResponseHandler<T> responseHandler) {
-        var context = HttpClientContext.create();
+        return executeRequest(request, HttpClientContext.create(), responseHandler);
+    }
+
+    private <T> T executeRequest(
+            ClassicHttpRequest request, HttpClientContext context, HttpClientResponseHandler<T> responseHandler) {
         try {
             return httpClient.execute(request, context, responseHandler);
         } catch (IggyServerException refusal) {
             throw settle(request, context, refusal);
         } catch (IOException e) {
-            if (committingPoll(request) && Boolean.TRUE.equals(context.getAttribute(ATTEMPTED))) {
+            boolean unrepeatable = committingPoll(request) || context.getAttribute(WRITE_RETRY) != null;
+            if (unrepeatable && Boolean.TRUE.equals(context.getAttribute(ATTEMPTED))) {
                 throw deferredFailure(true, e);
             }
             throw new IggyConnectionException("HTTP request failed", e);
@@ -622,6 +751,55 @@ final class InternalHttpClient implements Closeable {
         return statusCode >= 200 && statusCode < 300;
     }
 
+    private static byte[] readErrorBody(HttpEntity entity, int limit, String operation) throws IOException {
+        if (entity == null) {
+            return new byte[0];
+        }
+        if (entity.getContentLength() <= limit) {
+            var content = entity.getContent();
+            var body = content.readNBytes(limit + 1);
+            if (body.length <= limit) {
+                content.close();
+                return body;
+            }
+        }
+        throw new IggyMalformedResponseException(
+                operation + " error response exceeds the limit of " + limit + " bytes");
+    }
+
+    private static final class SnapshotResponse {
+        private final int maxBodyBytes;
+        private Snapshot archive;
+        private byte[] errorBody;
+
+        SnapshotResponse(int maxBodyBytes) {
+            this.maxBodyBytes = maxBodyBytes;
+        }
+
+        void read(ClassicHttpResponse response) throws IOException {
+            int status = response.getCode();
+            var entity = response.getEntity();
+            if (!isSuccessful(status)) {
+                errorBody = readErrorBody(entity, Math.min(maxBodyBytes, MAX_ERROR_BYTES), "Snapshot");
+                return;
+            }
+            if (status != HttpStatus.SC_OK) {
+                throw new IggyMalformedResponseException("Expected HTTP 200 for a snapshot, got " + status);
+            }
+            if (entity == null || entity.getContentLength() == 0) {
+                throw new IggyEmptyResponseException(CommandCode.System.GET_SNAPSHOT.toString());
+            }
+            var contentType = entity.getContentType();
+            if (!SNAPSHOT_TYPE.isSameMimeType(ContentType.parseLenient(contentType))) {
+                throw new IggyMalformedResponseException("Expected an application/zip snapshot response, got "
+                        + Objects.toString(contentType, "missing Content-Type"));
+            }
+            var content = entity.getContent();
+            archive = new Snapshot(content, entity.getContentLength(), maxBodyBytes);
+            content.close();
+        }
+    }
+
     private static final class AttemptRecordingExecutor extends HttpRequestExecutor {
         @Override
         public ClassicHttpResponse execute(
@@ -636,11 +814,7 @@ final class InternalHttpClient implements Closeable {
         }
     }
 
-    /**
-     * Resends what the default strategy resends: a 429 or a 503 answer to any request, and an I/O
-     * failure of an idempotent one, which a committing poll is not. Each resend marks the request
-     * uncertain unless the server provably never took the attempt before it.
-     */
+    /** Each resend marks the request uncertain unless the server provably never took the previous attempt. */
     private static final class UncertainAttempts extends DefaultHttpRequestRetryStrategy {
 
         @Override
@@ -650,6 +824,9 @@ final class InternalHttpClient implements Closeable {
 
         @Override
         public boolean retryRequest(HttpResponse response, int execCount, HttpContext context) {
+            if (context.getAttribute(WRITE_RETRY) == WriteRetry.NEVER) {
+                return false;
+            }
             boolean retry = super.retryRequest(response, execCount, context);
             // Only an admission refusal proves the attempt was not taken. A 503 can mean either.
             if (retry && response.getCode() != HttpStatus.SC_TOO_MANY_REQUESTS) {
@@ -660,6 +837,9 @@ final class InternalHttpClient implements Closeable {
 
         @Override
         public boolean retryRequest(HttpRequest request, IOException exception, int execCount, HttpContext context) {
+            if (context.getAttribute(WRITE_RETRY) != null) {
+                return false;
+            }
             boolean retry = super.retryRequest(request, exception, execCount, context);
             // The default strategy never resends a failed connection, so the failed attempt may
             // have reached the server.

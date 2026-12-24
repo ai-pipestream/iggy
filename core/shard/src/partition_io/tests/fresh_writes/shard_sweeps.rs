@@ -19,7 +19,6 @@ use super::*;
 
 /// [`swept_owner`] whose committed topic places its batches, as the topic
 /// of a placing partition does outside these fixtures.
-#[allow(clippy::future_not_send)]
 async fn swept_owner_of_placing_topic(
     directory: &Path,
 ) -> (IoTestShard, super::object_deletes::Shared) {
@@ -32,7 +31,6 @@ async fn swept_owner_of_placing_topic(
 
 /// The owner of [`swept_owner`] as the first of two shards. The second one
 /// is the test: it reads what the first asks it, and answers by hand.
-#[allow(clippy::future_not_send)]
 async fn first_of_two_shards(
     directory: &Path,
 ) -> (
@@ -50,19 +48,20 @@ async fn first_of_two_shards(
 fn asked_sweep(asked: &Receiver<ShardFrame>) -> Option<u64> {
     match asked.try_recv().ok()? {
         ShardFrame::Lifecycle(LifecycleFrame::ReportFreshObjects { sweep }) => Some(sweep),
-        _ => None,
+        ShardFrame::Consensus { .. } | ShardFrame::Replica { .. } | ShardFrame::Lifecycle(_) => {
+            None
+        }
     }
 }
 
 /// Start a sweep at `now`, and return its number once the second shard was
 /// asked.
-#[allow(clippy::future_not_send)]
 async fn sweep_asking_the_second_shard(
     owner: &IoTestShard,
     asked: &Receiver<ShardFrame>,
     now: IggyTimestamp,
 ) -> u64 {
-    owner.request_sweep_fresh_objects(now);
+    request_test_sweep(owner, now);
     until(owner, |_| !asked.is_empty()).await;
     asked_sweep(asked).expect("the first shard asks the second")
 }
@@ -84,7 +83,6 @@ fn answer_as_second_shard(owner: &IoTestShard, sweep: u64, in_use: Option<&[u128
 
 /// A fresh object of this replica that no partition of the first shard
 /// names, as a shard of an earlier life left it.
-#[allow(clippy::future_not_send)]
 async fn store_unnamed_object(owner: &IoTestShard, store: &MemoryStore) -> u128 {
     use iggy_object_store::{PutBody, PutOptions};
 
@@ -209,7 +207,6 @@ fn before_grace(now: IggyTimestamp) -> IggyTimestamp {
 
 /// Store `count` fresh objects of this replica that no partition names, as
 /// `shard` wrote them in an earlier life.
-#[allow(clippy::future_not_send)]
 async fn store_orphans(
     owner: &IoTestShard,
     store: &MemoryStore,
@@ -316,7 +313,7 @@ impl FreshObjectSweeper for FlakySweeper {
         if self.refuses.get() {
             return Box::pin(std::future::ready(Ok(partitions::FreshDeleted {
                 failed: objects,
-                kept: Vec::new(),
+                ..Default::default()
             })));
         }
         let keeps = std::mem::take(&mut *self.keeps.borrow_mut());
@@ -338,7 +335,6 @@ impl FreshObjectSweeper for FlakySweeper {
 /// Ask for a sweep at `now` until one brought the owner to `done`. A sweep
 /// asked for while another runs is dropped, and the owner starts sweeps of
 /// its own.
-#[allow(clippy::future_not_send)]
 async fn sweep_until(owner: &IoTestShard, now: IggyTimestamp, done: impl Fn(&IoTestShard) -> bool) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !done(owner) {
@@ -346,7 +342,7 @@ async fn sweep_until(owner: &IoTestShard, now: IggyTimestamp, done: impl Fn(&IoT
             std::time::Instant::now() < deadline,
             "the sweeps did not get there"
         );
-        owner.request_sweep_fresh_objects(now);
+        request_test_sweep(owner, now);
         compio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -371,7 +367,7 @@ async fn given_more_objects_past_their_grace_than_one_delete_job_takes_when_a_sw
             owner.metrics().fresh_objects_unnamed_value(),
             i64::try_from(OBJECTS).unwrap()
         );
-        owner.request_sweep_fresh_objects(past_grace(now));
+        request_test_sweep(&owner, past_grace(now));
         until(&owner, |_| fresh_objects(store).is_empty()).await;
         compio::time::sleep(Duration::from_millis(50)).await;
     })
@@ -415,19 +411,20 @@ async fn given_a_sweeper_when_the_pump_ticks_should_sweep_without_being_asked() 
 async fn given_a_sweep_that_deleted_some_objects_and_left_one_due_when_it_ends_should_start_the_next_one_at_once()
  {
     let directory = tempfile::tempdir().unwrap();
-    let (owner, executor) = Box::pin(swept_owner(directory.path())).await;
+    let (mut owner, executor) = Box::pin(swept_owner(directory.path())).await;
     let store = executor.0.store();
     let sweeper = FlakySweeper::wrap(&owner);
     let objects = Box::pin(store_orphans(&owner, store, 0, 3)).await;
     owner.set_fresh_sweep_pace(Duration::from_mins(1), FRESH_OBJECTS_PER_SWEEP);
-    let now = IggyTimestamp::now();
+    owner.fresh_sweeps.grace = Duration::from_millis(20);
 
     pumped(&owner, async {
-        // The sweep the owner starts by itself reads the clock, so the
-        // objects are found unnamed in the past.
-        sweep(&owner, before_grace(now)).await;
+        owner.request_sweep_fresh_objects(IggyTimestamp::now());
+        until(&owner, |owner| owner.fresh_sweeps_settled() == 1).await;
+        assert_eq!(fresh_objects(store), objects);
+        compio::time::sleep(owner.fresh_sweeps.grace).await;
         sweeper.keeps.borrow_mut().push(objects[0]);
-        owner.request_sweep_fresh_objects(now);
+        owner.request_sweep_fresh_objects(IggyTimestamp::now());
         until(&owner, |_| fresh_objects(store).is_empty()).await;
         compio::time::sleep(Duration::from_millis(50)).await;
     })
@@ -518,7 +515,7 @@ async fn given_a_shard_that_holds_more_objects_than_a_sweep_lists_when_sweeps_ru
     let now = IggyTimestamp::now();
 
     pumped(&owner, async {
-        owner.request_sweep_fresh_objects(now);
+        request_test_sweep(&owner, now);
         until(&owner, |owner| {
             owner.metrics().fresh_objects_unnamed_value() == 7
         })
@@ -588,6 +585,7 @@ async fn given_a_placing_partition_that_is_not_normal_when_a_sweep_runs_past_the
     let directory = tempfile::tempdir().unwrap();
     let (owner, executor) = Box::pin(swept_owner(directory.path())).await;
     let store = executor.0.store();
+    let changing = place_stuck_partition(&owner);
     let sweeper = FlakySweeper::wrap(&owner);
     Box::pin(store_orphans(&owner, store, 0, 1)).await;
     let now = IggyTimestamp::now();
@@ -595,20 +593,20 @@ async fn given_a_placing_partition_that_is_not_normal_when_a_sweep_runs_past_the
     pumped(&owner, async {
         sweep(&owner, before_grace(now)).await;
         let partitions = owner.plane.partitions();
-        let consensus = partitions.get_by_ns(&namespace()).unwrap().consensus();
-        let MessageBag::StartViewChange(change) = view_control_message(
-            namespace(),
-            Command::StartViewChange,
-            consensus.view() + 1,
-            consensus.replica(),
-        ) else {
+        let consensus = partitions.get_by_ns(&changing).unwrap().consensus();
+        let MessageBag::StartViewChange(change) =
+            view_control_message(changing, Command::StartViewChange, consensus.view() + 2, 1)
+        else {
             unreachable!()
         };
         consensus.handle_start_view_change(consensus::PlaneKind::Partitions, change.header());
         assert!(!consensus.is_normal());
 
-        owner.request_sweep_fresh_objects(now);
-        compio::time::sleep(Duration::from_millis(200)).await;
+        request_test_sweep(&owner, now);
+        until(&owner, |owner| {
+            owner.metrics().fresh_sweeps_held_value() == 1
+        })
+        .await;
     })
     .await;
 
@@ -619,15 +617,13 @@ async fn given_a_placing_partition_that_is_not_normal_when_a_sweep_runs_past_the
 
 /// Ask for a sweep at `now` that a shard which cannot tell ends, and give it
 /// the time a sweep takes to settle and delete.
-#[allow(clippy::future_not_send)]
-async fn sweep_that_cannot_settle(owner: &IoTestShard, now: IggyTimestamp) {
-    owner.request_sweep_fresh_objects(now);
+pub(super) async fn sweep_that_cannot_settle(owner: &IoTestShard, now: IggyTimestamp) {
+    request_test_sweep(owner, now);
     compio::time::sleep(Duration::from_millis(200)).await;
 }
 
 /// Commit one send to the partition and run the sweep that first finds its
 /// object named. Returns the object.
-#[allow(clippy::future_not_send)]
 async fn commit_a_named_object(
     owner: &IoTestShard,
     store: &MemoryStore,
@@ -770,7 +766,6 @@ async fn given_sweeps_held_by_a_rebuilt_placing_partition_when_its_state_transfe
 
 /// Fence the partition for a rebuild, as a replica does when its copy
 /// diverged from the view, and wait for the pump to drop the fenced copy.
-#[allow(clippy::future_not_send)]
 async fn drop_for_a_rebuild(owner: &IoTestShard) {
     let partitions = owner.plane.partitions();
     let partition = partitions.get_mut_by_ns(&namespace()).unwrap();
@@ -785,7 +780,6 @@ async fn drop_for_a_rebuild(owner: &IoTestShard) {
 /// Hand the pump the next copy of the partition, as the reconciler does
 /// after a rebuild: it places its batches, holds none, and waits for a state
 /// transfer.
-#[allow(clippy::future_not_send)]
 async fn insert_copy_awaiting_a_state_transfer(owner: &IoTestShard) {
     use consensus::MetadataHandle;
     use metadata::impls::metadata::StreamsFrontend;
@@ -860,7 +854,6 @@ async fn given_a_fenced_placing_partition_that_committed_metadata_dropped_when_s
 
 /// Drop the fenced `partition` from the shard, as the pump does once the
 /// files of the copy are gone or quarantined.
-#[allow(clippy::future_not_send)]
 async fn drop_fenced_partition(owner: &IoTestShard, partition: IggyNamespace) {
     owner.enqueue_reconcile_op(ReconcileOp::ConfirmRemove {
         namespace: partition,
@@ -948,7 +941,7 @@ async fn given_a_sweep_in_flight_when_more_sweeps_are_asked_for_should_start_non
     let now = IggyTimestamp::now();
     let ask_often = || async {
         for _ in 0..12 {
-            owner.request_sweep_fresh_objects(past_grace(now));
+            request_test_sweep(&owner, past_grace(now));
             compio::time::sleep(Duration::from_millis(5)).await;
         }
     };
@@ -956,7 +949,7 @@ async fn given_a_sweep_in_flight_when_more_sweeps_are_asked_for_should_start_non
     pumped(&owner, async {
         let (release, held) = futures::channel::oneshot::channel();
         *sweeper.held_list.borrow_mut() = Some(held);
-        owner.request_sweep_fresh_objects(now);
+        request_test_sweep(&owner, now);
         until(&owner, |_| sweeper.lists.get() == 1).await;
         ask_often().await;
         assert_eq!(sweeper.lists.get(), 1);
@@ -965,7 +958,7 @@ async fn given_a_sweep_in_flight_when_more_sweeps_are_asked_for_should_start_non
 
         let (release, held) = futures::channel::oneshot::channel();
         *sweeper.held_delete.borrow_mut() = Some(held);
-        owner.request_sweep_fresh_objects(past_grace(now));
+        request_test_sweep(&owner, past_grace(now));
         until(&owner, |_| sweeper.deletes.get() == 1).await;
         ask_often().await;
         assert_eq!(sweeper.lists.get(), 2);

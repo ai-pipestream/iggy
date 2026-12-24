@@ -89,34 +89,11 @@ fn start_root_initialization(
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_uncommitted_root_when_primary_crashes_should_recover_or_replace_the_prepare() {
     for replicated in [true, false] {
-        let mut sim = Simulator::build_inner(
-            3,
-            2,
-            std::iter::once(1),
-            PacketSimulatorOptions {
-                node_count: 3,
-                client_count: 1,
-                seed: 4585,
-                ..Default::default()
-            },
-            true,
-            None,
-            false,
-            None,
-            false,
-        );
+        let mut sim = rootless_cluster(2, 4585, None);
         for node in &sim.replicas {
-            assert!(
-                node.shards[0]
-                    .plane
-                    .metadata()
-                    .mux_stm
-                    .users()
-                    .read(|users| users.items.is_empty())
-            );
+            assert!(has_no_users(node));
         }
         let client = SimClient::new(1);
         sim.outboxes[1].insert_client_meta(ClientConnMeta::new(
@@ -134,66 +111,24 @@ fn given_uncommitted_root_when_primary_crashes_should_recover_or_replace_the_pre
             iggy_binary_protocol::result_code(reply.body()),
             Some(IggyError::TransientNotAccepted.as_code())
         );
-        for backup in [1, 2] {
-            if replicated {
-                sim.network
-                    .link_filter_mut(ProcessId::Replica(backup), ProcessId::Replica(0))
-                    .remove(Command::PrepareOk);
-            } else {
-                sim.network
-                    .link_filter_mut(ProcessId::Replica(0), ProcessId::Replica(backup))
-                    .remove(Command::Prepare);
-            }
-        }
+        withhold_root_quorum(&mut sim, replicated);
         let _primary = start_root_initialization(&mut sim, 0, true);
         let backups = [
             start_root_initialization(&mut sim, 1, !replicated),
             start_root_initialization(&mut sim, 2, !replicated),
         ];
-        for _ in 0..200 {
-            sim.step();
-            if sim.replicas[0].metadata_journal.last_op() == Some(1)
-                && (!replicated
-                    || sim
-                        .replicas
-                        .iter()
-                        .all(|node| node.metadata_journal.last_op() == Some(1)))
-            {
-                break;
-            }
-        }
+        step_until_root_journaled(&mut sim, replicated);
         let original_checksum = sim.replicas[0].metadata_journal.header(1).unwrap().checksum;
         for (index, node) in sim.replicas.iter().enumerate() {
             assert_eq!(
                 node.metadata_journal.last_op(),
                 (index == 0 || replicated).then_some(1)
             );
-            assert!(
-                node.shards[0]
-                    .plane
-                    .metadata()
-                    .mux_stm
-                    .users()
-                    .read(|users| users.items.is_empty())
-            );
+            assert!(has_no_users(node));
         }
         sim.replica_crash(0);
-        if !replicated {
-            for backup in [1, 2] {
-                sim.network
-                    .link_clear(ProcessId::Replica(0), ProcessId::Replica(backup));
-            }
-        }
-        sim.network.clear_partition();
-        for _ in 0..2_000 {
-            sim.step();
-            if backups
-                .iter()
-                .all(|initialization| initialization.result.borrow().is_some())
-            {
-                break;
-            }
-        }
+        release_root_quorum(&mut sim, replicated);
+        step_until_initialized(&mut sim, 2_000, &backups);
         sim.shell_login_via(&client, 1);
         assert_ne!(client.session_id(), 0);
         for initialization in &backups {
@@ -203,11 +138,7 @@ fn given_uncommitted_root_when_primary_crashes_should_recover_or_replace_the_pre
             let primary = [1u8, 2]
                 .into_iter()
                 .find(|&node| {
-                    sim.replicas[usize::from(node)].shards[0]
-                        .plane
-                        .metadata()
-                        .consensus
-                        .as_ref()
+                    sim.metadata_consensus(usize::from(node))
                         .unwrap()
                         .is_primary()
                 })
@@ -226,12 +157,7 @@ fn given_uncommitted_root_when_primary_crashes_should_recover_or_replace_the_pre
         }
         sim.replica_restart(0);
         let restarted = start_root_initialization(&mut sim, 0, false);
-        for _ in 0..2_000 {
-            sim.step();
-            if restarted.result.borrow().is_some() {
-                break;
-            }
-        }
+        step_until_initialized(&mut sim, 2_000, std::slice::from_ref(&restarted));
         assert!(matches!(*restarted.result.borrow(), Some(Ok(()))));
         for node in &sim.replicas {
             let header = node.metadata_journal.header(1).unwrap();
@@ -259,19 +185,117 @@ fn given_uncommitted_root_when_primary_crashes_should_recover_or_replace_the_pre
     }
 }
 
+/// A three-replica shell cluster with one client and no seeded root user, as
+/// a fresh deployment boots before root initialization.
+fn rootless_cluster(
+    shards_per_replica: u16,
+    seed: u64,
+    data_dir_root: Option<&std::path::Path>,
+) -> Simulator {
+    Simulator::build_inner(BuildParams {
+        replica_count: 3,
+        shards_per_replica,
+        clients: std::iter::once(1),
+        network_options: PacketSimulatorOptions {
+            node_count: 3,
+            client_count: 1,
+            seed,
+            ..Default::default()
+        },
+        shell: true,
+        data_dir_root,
+        seed_root: false,
+        repair_ring_bytes_max: None,
+        disk_io: DiskIo::Buffered,
+        fenced_bootstrap: false,
+    })
+}
+
+fn has_no_users(node: &SimReplica) -> bool {
+    node.shards[0]
+        .plane
+        .metadata()
+        .mux_stm
+        .users()
+        .read(|users| users.items.is_empty())
+}
+
+/// Keep the root prepare from reaching a quorum: when `replicated`, drop the
+/// backups' `PrepareOk`, else the primary's `Prepare`.
+fn withhold_root_quorum(sim: &mut Simulator, replicated: bool) {
+    for backup in [1, 2] {
+        if replicated {
+            sim.network
+                .link_filter_mut(ProcessId::Replica(backup), ProcessId::Replica(0))
+                .remove(Command::PrepareOk);
+        } else {
+            sim.network
+                .link_filter_mut(ProcessId::Replica(0), ProcessId::Replica(backup))
+                .remove(Command::Prepare);
+        }
+    }
+}
+
+/// Once replica 0 crashed: clear its links to the backups unless
+/// `replicated`, then clear the network partition.
+fn release_root_quorum(sim: &mut Simulator, replicated: bool) {
+    if !replicated {
+        for backup in [1, 2] {
+            sim.network
+                .link_clear(ProcessId::Replica(0), ProcessId::Replica(backup));
+        }
+    }
+    sim.network.clear_partition();
+}
+
+/// Step until replica 0, and every replica when `replicated`, journals the
+/// root prepare at op 1, for at most 200 steps.
+fn step_until_root_journaled(sim: &mut Simulator, replicated: bool) {
+    for _ in 0..200 {
+        sim.step();
+        if sim.replicas[0].metadata_journal.last_op() == Some(1)
+            && (!replicated
+                || sim
+                    .replicas
+                    .iter()
+                    .all(|node| node.metadata_journal.last_op() == Some(1)))
+        {
+            break;
+        }
+    }
+}
+
+/// Step until every one of `initializations` finished, for at most `steps`.
+fn step_until_initialized(
+    sim: &mut Simulator,
+    steps: usize,
+    initializations: &[RootInitialization],
+) {
+    for _ in 0..steps {
+        sim.step();
+        if initializations
+            .iter()
+            .all(|initialization| initialization.result.borrow().is_some())
+        {
+            break;
+        }
+    }
+}
+
 #[test]
 fn given_a_solo_replica_without_credentials_when_initializing_root_should_fail_without_waiting() {
-    let mut sim = Simulator::build_inner(
-        1,
-        1,
-        std::iter::empty(),
-        PacketSimulatorOptions::default(),
-        true,
-        None,
-        false,
-        None,
-        false,
-    );
+    let mut sim = Simulator::build_inner(BuildParams {
+        replica_count: 1,
+        shards_per_replica: 1,
+        clients: std::iter::empty(),
+        network_options: PacketSimulatorOptions::default(),
+        shell: true,
+        data_dir_root: None,
+        seed_root: false,
+        repair_ring_bytes_max: None,
+        disk_io: DiskIo::Buffered,
+        fenced_bootstrap: false,
+    });
     let initialization = start_root_initialization(&mut sim, 0, false);
     sim.step();
     assert!(matches!(
@@ -286,20 +310,21 @@ fn given_a_solo_replica_without_credentials_when_initializing_root_should_fail_w
 #[test]
 fn given_root_initialization_when_shutdown_before_commit_should_exit_cleanly() {
     for with_credentials in [false, true] {
-        let mut sim = Simulator::build_inner(
-            3,
-            1,
-            std::iter::empty(),
-            PacketSimulatorOptions {
+        let mut sim = Simulator::build_inner(BuildParams {
+            replica_count: 3,
+            shards_per_replica: 1,
+            clients: std::iter::empty(),
+            network_options: PacketSimulatorOptions {
                 node_count: 3,
                 ..Default::default()
             },
-            true,
-            None,
-            false,
-            None,
-            false,
-        );
+            shell: true,
+            data_dir_root: None,
+            seed_root: false,
+            repair_ring_bytes_max: None,
+            disk_io: DiskIo::Buffered,
+            fenced_bootstrap: false,
+        });
         for backup in [1, 2] {
             sim.network
                 .link_filter_mut(ProcessId::Replica(backup), ProcessId::Replica(0))
@@ -321,27 +346,11 @@ fn given_root_initialization_when_shutdown_before_commit_should_exit_cleanly() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_journaled_root_when_a_fresh_replica_needs_state_transfer_should_recover_without_credentials()
  {
     for chunk in [2, 128] {
         let directory = tempfile::tempdir().unwrap();
-        let mut sim = Simulator::build_inner(
-            3,
-            1,
-            std::iter::once(1),
-            PacketSimulatorOptions {
-                node_count: 3,
-                client_count: 1,
-                seed: 4586,
-                ..Default::default()
-            },
-            true,
-            Some(directory.path()),
-            false,
-            None,
-            false,
-        );
+        let mut sim = rootless_cluster(1, 4586, Some(directory.path()));
         for node in &sim.replicas {
             for shard in &node.shards {
                 shard.set_repair_chunk_max(chunk);
@@ -352,15 +361,7 @@ fn given_journaled_root_when_a_fresh_replica_needs_state_transfer_should_recover
             start_root_initialization(&mut sim, 0, true),
             start_root_initialization(&mut sim, 1, false),
         ];
-        for _ in 0..200 {
-            sim.step();
-            if initializations
-                .iter()
-                .all(|initialization| initialization.result.borrow().is_some())
-            {
-                break;
-            }
-        }
+        step_until_initialized(&mut sim, 200, &initializations);
         for initialization in &initializations {
             assert!(matches!(*initialization.result.borrow(), Some(Ok(()))));
         }
@@ -547,4 +548,88 @@ fn given_checkpoint_root_when_simulator_stops_should_retain_its_system_directory
     );
     drop(sim);
     assert!(system_path.exists());
+}
+
+/// A metadata primary learns which voters are up from the readiness
+/// coordinator of its shard, which reports first at the first consensus
+/// tick. An unfenced bootstrap gives replica 0 view 0 at once, so creates can
+/// reach it before that report. They must wait for it rather than place a
+/// partition on a voter that is down.
+#[test]
+fn given_a_crashed_voter_when_creates_arrive_before_the_first_tick_should_refuse_them() {
+    const DOWN: u8 = 2;
+    const STREAM: &str = "early";
+    const TOPIC: &str = "placed";
+    /// Created with no partition, so that adding partitions has a topic.
+    const SPARE: &str = "spare";
+    /// The second of two partitions leads on the least loaded node, which is
+    /// `DOWN` when every node counts as ready.
+    const PARTITIONS: u32 = 2;
+    const FACTOR: Option<u32> = Some(2);
+    let (mut sim, client) = cluster(0x5EED_B009);
+    sim.replica_crash(DOWN);
+
+    let registered = answer_before_any_tick(&mut sim, client.register());
+    client.bind_session(registered.header().commit);
+    for request in [
+        client.create_stream(STREAM),
+        client.create_topic_with_factor(STREAM, SPARE, 0, FACTOR),
+    ] {
+        let reply = answer_before_any_tick(&mut sim, request);
+        assert!(
+            reply.header().has_committed_result(),
+            "creating no partition needs no placement, request {}",
+            reply.header().request
+        );
+    }
+    let answers = [
+        client.create_topic_with_factor(STREAM, TOPIC, PARTITIONS, FACTOR),
+        client.create_partitions(STREAM, SPARE, PARTITIONS),
+    ]
+    .map(|request| {
+        let reply = answer_before_any_tick(&mut sim, request);
+        (
+            iggy_binary_protocol::result_code(reply.body()),
+            reply.header().has_committed_result(),
+        )
+    });
+    let mut on_down = Vec::new();
+    let () = sim.replicas[0].shards[0]
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .read(|inner| {
+            for (_, stream) in &inner.items {
+                for (_, topic) in &stream.topics {
+                    for partition in &topic.partitions {
+                        let nodes = partition.members.map(|members| members.nodes().to_vec());
+                        on_down.extend(nodes.filter(|nodes| nodes.contains(&DOWN)));
+                    }
+                }
+            }
+        });
+
+    let refused = (Some(IggyError::TransientNotAccepted.as_code()), false);
+    assert_eq!(
+        (answers, on_down),
+        ([refused; 2], Vec::<Vec<u8>>::new()),
+        "the (result code, committed) of the topic create and of the partition create, \
+         then the members of each partition placed on replica {DOWN}"
+    );
+}
+
+/// Send `request` to replica 0 and exchange packets until its reply comes
+/// back, with no consensus tick, so no readiness coordinator runs.
+fn answer_before_any_tick(
+    sim: &mut Simulator,
+    request: Message<RoutedRequestHeader>,
+) -> Message<ReplyHeader> {
+    let (client, id) = (request.header().client, request.header().request);
+    sim.submit_request(client, 0, request.into_generic());
+    (0..SETUP_TOTAL_STEPS)
+        .flat_map(|_| sim.exchange_packets())
+        .map(|(_, reply)| reply)
+        .find(|reply| reply.header().request == id)
+        .unwrap_or_else(|| panic!("no reply to request {id} without a tick"))
 }

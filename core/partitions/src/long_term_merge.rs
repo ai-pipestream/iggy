@@ -65,6 +65,7 @@ use iggy_object_store::{
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
+use server_common::disk_io::DiskIo;
 use tracing::{debug, error, warn};
 
 use crate::IggyPartition;
@@ -145,6 +146,7 @@ impl MergeLimits {
 pub struct MergeRun {
     /// Where the first segment is in the log.
     pub first: usize,
+    /// How many segments the merge replaces.
     pub count: usize,
     /// The first offset of the first segment.
     pub start_offset: u64,
@@ -168,46 +170,81 @@ impl MergeRun {
     /// `limits.output_max` and a replace takes that many. A segment that is
     /// not small is not read: merging it would cost its bytes and make the
     /// log no shorter. A small segment alone in its run stays.
+    ///
+    /// No merge has the first and the last offset of one of `expired`, the
+    /// sorted keys the log takes no replace under. Its run then gives the
+    /// next shorter merge, or the first one that starts later.
     #[must_use]
-    pub fn all(segments: &[ManifestSegment], limits: MergeLimits) -> Vec<Self> {
+    pub fn all(
+        segments: &[ManifestSegment],
+        limits: MergeLimits,
+        expired: &[(u64, u64)],
+    ) -> Vec<Self> {
         let small = |segment: &&ManifestSegment| segment.size < limits.small_below;
         let mut merges = Vec::new();
         let mut first = 0;
         while first < segments.len() {
             let run = segments[first..].iter().take_while(small).count();
-            let mut merge = Self {
-                first,
-                count: 0,
-                start_offset: segments[first].start_offset,
-                bytes: 0,
-            };
-            for segment in &segments[first..first + run] {
-                if merge.count == REPLACE_SOURCES_MAX
-                    || merge.bytes + segment.size > limits.output_max
-                {
-                    break;
-                }
-                merge.count += 1;
-                merge.bytes += segment.size;
-            }
-            if merge.count >= 2 {
-                merges.push(merge);
-            }
+            let end = first + run;
+            merges.extend((first..end).find_map(|first| {
+                Self::longest(&segments[..end], first, limits.output_max)
+                    .without_expired(segments, expired)
+            }));
             first += run.max(1);
         }
         merges
     }
 
+    /// The segments of `segments` from the one at `first` on, for as long as
+    /// their bytes fit in `output_max` and a replace takes that many.
+    fn longest(segments: &[ManifestSegment], first: usize, output_max: u64) -> Self {
+        let mut merge = Self {
+            first,
+            count: 0,
+            start_offset: segments[first].start_offset,
+            bytes: 0,
+        };
+        for segment in segments[first..].iter().take(REPLACE_SOURCES_MAX) {
+            if merge.bytes + segment.size > output_max {
+                break;
+            }
+            merge.count += 1;
+            merge.bytes += segment.size;
+        }
+        merge
+    }
+
+    /// This merge without as many of its last segments as it takes for its
+    /// offsets to be none of `expired`. `None` when fewer than two are left.
+    fn without_expired(
+        mut self,
+        segments: &[ManifestSegment],
+        expired: &[(u64, u64)],
+    ) -> Option<Self> {
+        while self.count >= 2 {
+            let last = &segments[self.first + self.count - 1];
+            let key = (self.start_offset, last.end_offset);
+            if expired.binary_search(&key).is_err() {
+                return Some(self);
+            }
+            self.count -= 1;
+            self.bytes -= last.size;
+        }
+        None
+    }
+
     /// The merge of `segments` within `limits` that makes the log shortest,
-    /// and of several that do, the one at the lowest offset. A merge whose
-    /// sources `skipped` names is left out.
+    /// and of several that do, the one at the lowest offset. None has the
+    /// offsets of one of `expired`, see [`Self::all`]. A merge whose sources
+    /// `skipped` names is left out.
     #[must_use]
     pub fn best(
         segments: &[ManifestSegment],
         limits: MergeLimits,
+        expired: &[(u64, u64)],
         skipped: impl Fn(&[ManifestSegment]) -> bool,
     ) -> Option<Self> {
-        Self::all(segments, limits)
+        Self::all(segments, limits, expired)
             .into_iter()
             .filter(|merge| !skipped(merge.sources(segments)))
             // The first of equal ones is the one at the lowest offset.
@@ -228,10 +265,11 @@ impl MergeRun {
     #[must_use]
     pub fn relieving(
         segments: &[ManifestSegment],
+        expired: &[(u64, u64)],
         skipped: impl Fn(&[ManifestSegment]) -> bool,
     ) -> Option<Self> {
         std::iter::successors(Some(MergeLimits::NORMAL), |limits| limits.doubled())
-            .find_map(|limits| Self::best(segments, limits, &skipped))
+            .find_map(|limits| Self::best(segments, limits, expired, &skipped))
     }
 
     fn sources<'a>(&self, segments: &'a [ManifestSegment]) -> &'a [ManifestSegment] {
@@ -265,16 +303,19 @@ impl MergeRun {
 
 /// One merge, as the partition's owner captured it.
 pub struct SegmentMerge {
+    /// The prefix of the partition incarnation's objects.
     pub prefix: ObjectPrefix,
     /// The segments to merge as the long-term log lists them, in offset
     /// order.
     pub sources: Vec<ManifestSegment>,
+    /// The partition's directory, where the merge writes its files.
     pub partition_dir: String,
     /// The class the merge runs in: [`TierJobClass::Housekeeping`], or
     /// [`TierJobClass::Upload`] for a log near its limit.
     pub class: TierJobClass,
 }
 
+/// Why a merge stored no segment.
 #[derive(Debug, thiserror::Error)]
 pub enum MergeError {
     /// The store does not hold the bytes the long-term log committed for
@@ -282,17 +323,25 @@ pub enum MergeError {
     #[error(
         "the object of the long-term segment at offset {start_offset} is not what was committed"
     )]
-    SourceDiverged { start_offset: u64 },
+    SourceDiverged {
+        /// The first offset of the segment.
+        start_offset: u64,
+    },
+    /// The store failed a read of a source.
     #[error("cannot read a segment to merge: {0}")]
     Store(ObjectStoreError),
     /// The bytes of the sources together are not one segment.
     #[error("the merged segment from offset {start_offset} is not a segment: {reason}")]
     Malformed {
+        /// The first offset of the merged segment.
         start_offset: u64,
+        /// What is wrong with it.
         reason: &'static str,
     },
+    /// A file of the merge could not be written or read.
     #[error("cannot write the merged segment: {0}")]
     Io(#[from] io::Error),
+    /// The merged segment could not be stored.
     #[error(transparent)]
     Upload(UploadError),
 }
@@ -324,6 +373,7 @@ pub struct ExecutorLongTermMerger<E> {
 }
 
 impl<E> ExecutorLongTermMerger<E> {
+    /// Jobs that go through `executor`, with the object keys of `layout`.
     #[must_use]
     pub const fn new(executor: E, layout: KeyLayout) -> Self {
         Self { executor, layout }
@@ -369,8 +419,8 @@ impl SegmentMerge {
             .store(store, layout, start_offset, &log_path, &index_path)
             .await;
         // Left behind, the files are swept at the next boot.
-        let _ = compio::fs::remove_file(&log_path).await;
-        let _ = compio::fs::remove_file(&index_path).await;
+        let _: Option<()> = compio::fs::remove_file(&log_path).await.ok();
+        let _: Option<()> = compio::fs::remove_file(&index_path).await.ok();
         stored
     }
 
@@ -378,12 +428,12 @@ impl SegmentMerge {
         &self,
         store: &S,
         layout: &KeyLayout,
-        start_offset: u64,
+        first_offset: u64,
         log_path: &str,
         index_path: &str,
     ) -> Result<ManifestSegment, MergeError> {
         let malformed = |reason| MergeError::Malformed {
-            start_offset,
+            start_offset: first_offset,
             reason,
         };
         let key = |start_offset, end_offset, object| {
@@ -405,8 +455,9 @@ impl SegmentMerge {
 
         // The index comes from the bytes of the file and from nothing else,
         // so it is the one a rewrite of the same offsets builds.
-        let mut walk = LogWalk::new(start_offset);
-        hash_segment_range(log_path, 0, size, &mut walk, None).await?;
+        // A temporary merge file never aliases a partition log.
+        let mut walk = LogWalk::new(first_offset);
+        hash_segment_range(log_path, 0, size, &mut walk, None, DiskIo::Buffered).await?;
         let walked = walk.finish().map_err(malformed)?;
         let merged = concatenated(&self.sources, walked.hashes.blake3)
             .ok_or_else(|| malformed("it has no source"))?;
@@ -420,6 +471,7 @@ impl SegmentMerge {
         write_file(index_path, walked.index).await?;
 
         let upload = SegmentUpload {
+            disk_io: DiskIo::Buffered,
             prefix: self.prefix,
             record: SegmentRecord {
                 start_offset: merged.start_offset,
@@ -432,6 +484,7 @@ impl SegmentMerge {
                 hash: merged.hash,
                 crc32c: merged.crc32c,
                 source: HashSource::Disk,
+                starts_after_gap: false,
             },
             log_path: log_path.to_owned(),
             index_path: index_path.to_owned(),
@@ -441,6 +494,7 @@ impl SegmentMerge {
             &upload,
             key(merged.start_offset, merged.end_offset, SegmentObject::Log),
             &key(merged.start_offset, merged.end_offset, SegmentObject::Index),
+            None,
         )
         .await
         .map_err(MergeError::Upload)?;
@@ -614,7 +668,10 @@ pub enum MergeSettled {
     Waiting(ManifestSegment),
     /// The long-term log lists the segment in the place of `replaced`
     /// others.
-    Committed { replaced: usize },
+    Committed {
+        /// How many segments the merged one replaced.
+        replaced: usize,
+    },
     /// A trim removed a segment the merged one starts or ends with, so no
     /// command can list it, and its object waits for its delete.
     Retired,
@@ -625,6 +682,9 @@ struct RunningMerge {
     id: u64,
     /// How many segments it merges.
     sources: usize,
+    /// The first and the last offset of the merged segment, which name its
+    /// object's key.
+    key: (u64, u64),
     /// The scope whose end stops it.
     _scope: TierScope,
 }
@@ -644,6 +704,11 @@ pub struct LongTermMerges {
     /// The first offsets of the segments whose objects were not the bytes
     /// the log committed. No merge of this view reads them again.
     quarantined: BTreeSet<u64>,
+    /// The first and last offsets of the merged segments the store already
+    /// held a different object under, as a rewrite that split around a
+    /// diverged key left behind. No merge of this view writes them again,
+    /// so a divergence is not retried forever under the same key.
+    diverged: BTreeSet<(u64, u64)>,
     /// The first offset of the last merged segment of this view, when it
     /// came out small. Only a shard's scan merges it again, so a run that
     /// grows by a segment at a time is not rewritten once for each. A log
@@ -668,7 +733,7 @@ impl LongTermMerges {
     }
 
     /// Forget what this view learned and cancel the merge in flight.
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         *self = Self {
             jobs: self.jobs,
             ..Self::default()
@@ -740,11 +805,11 @@ where
         }
         let partition_dir = self.partition_dir()?;
         let near_limit = self.long_term_log_near_limit();
-        let lane = self.long_term_merges_of_this_view();
+        let view_lane = self.long_term_merges_of_this_view();
         if pass == MergePass::Scan || near_limit {
-            lane.resting = None;
+            view_lane.resting = None;
         }
-        if lane.running.is_some() || lane.stored.is_some() {
+        if view_lane.running.is_some() || view_lane.stored.is_some() {
             return None;
         }
         let run = match self.registered_merge() {
@@ -758,6 +823,12 @@ where
             }
         };
         let sources = run.sources(self.long_term_segments()).to_vec();
+        let key = (
+            run.start_offset,
+            sources
+                .last()
+                .map_or(run.start_offset, |last| last.end_offset),
+        );
         let prefix = crate::object_prefix(self.namespace(), self.created_revision());
         let scope = TierScope::new();
         let token = scope.token();
@@ -767,6 +838,7 @@ where
         lane.running = Some(RunningMerge {
             id,
             sources: sources.len(),
+            key,
             _scope: scope,
         });
         let merge = SegmentMerge {
@@ -826,13 +898,30 @@ where
                 Some(merged)
             }
             Ok(Err(MergeError::SourceDiverged { start_offset })) => {
-                lane.quarantined.insert(start_offset);
+                let _: bool = lane.quarantined.insert(start_offset);
                 lane.registration = None;
                 error!(
                     namespace_raw,
                     start_offset,
                     "the object of a long-term segment is not what the partition committed, \
                      and the segments around it are no longer merged"
+                );
+                None
+            }
+            Ok(Err(MergeError::Upload(UploadError::Diverged { .. }))) => {
+                // The store already holds a different object under the merged
+                // key, as a rewrite that split around it left behind. Its
+                // registration is dropped so it may expire, and the key is not
+                // merged again in this view, so the log does not wedge on a
+                // divergence it would retry under the same key forever.
+                let _: bool = lane.diverged.insert(running.key);
+                lane.registration = None;
+                warn!(
+                    namespace_raw,
+                    start_offset = running.key.0,
+                    end_offset = running.key.1,
+                    "the store holds a different object under the key of a merged long-term \
+                     segment, and that key is not merged again in this view"
                 );
                 None
             }
@@ -914,7 +1003,7 @@ where
     /// long-term segments: the settled primary of a partition that places
     /// its batches.
     fn merges_long_term_segments(&self) -> bool {
-        self.places_batches() && self.state_machines_current()
+        self.keeps_long_term_log() && self.state_machines_current()
     }
 
     fn long_term_log_near_limit(&self) -> bool {
@@ -936,7 +1025,9 @@ where
                 .registration(start_offset, end_offset)
                 .is_some_and(|held| held.registered_at >= registration.registered_at),
             LongTermObject::Unannounced if !log.registrations_full() => false,
-            _ => return Registered::Gone,
+            LongTermObject::Listed | LongTermObject::Unannounced | LongTermObject::Dead => {
+                return Registered::Gone;
+            }
         };
         if !held {
             return Registered::Pending(registration);
@@ -965,27 +1056,32 @@ where
 
     /// The best merge of the partition's long-term segments whose sources
     /// `skipped` does not name. A log near its limit takes larger segments
-    /// when it has no small ones to merge. A merge whose registration
-    /// expired is left out: the log refuses its replace.
+    /// when it has no small ones to merge. None is a merge whose registration
+    /// expired: the log refuses its replace.
     fn best_segment_merge(&self, skipped: impl Fn(&[ManifestSegment]) -> bool) -> Option<MergeRun> {
         let segments = self.long_term_segments();
-        let expired = self.long_term_log().map_or(&[][..], LongTermLog::expired);
-        let skipped = |sources: &[ManifestSegment]| {
-            skipped(sources)
-                || sources
-                    .first()
-                    .zip(sources.last())
-                    .is_some_and(|(first, last)| {
-                        expired
-                            .binary_search(&(first.start_offset, last.end_offset))
-                            .is_ok()
-                    })
-        };
+        let expired = self.merge_output_keys_to_skip();
         if self.long_term_log_near_limit() {
-            MergeRun::relieving(segments, skipped)
+            MergeRun::relieving(segments, &expired, skipped)
         } else {
-            MergeRun::best(segments, MergeLimits::NORMAL, skipped)
+            MergeRun::best(segments, MergeLimits::NORMAL, &expired, skipped)
         }
+    }
+
+    /// The merged keys no merge of this view writes under, ascending: the
+    /// log's expired registrations, which take no replace, and the keys the
+    /// store already holds a different object under.
+    fn merge_output_keys_to_skip(&self) -> Vec<(u64, u64)> {
+        let lane = &self.long_term_merges;
+        let expired = self.long_term_log().map_or(&[][..], LongTermLog::expired);
+        let diverged = (lane.view == Some(self.consensus().view()))
+            .then_some(&lane.diverged)
+            .into_iter()
+            .flatten()
+            .copied();
+        let mut keys: BTreeSet<(u64, u64)> = expired.iter().copied().collect();
+        keys.extend(diverged);
+        keys.into_iter().collect()
     }
 
     /// The merge state of the current view. What an earlier view left is
@@ -1027,14 +1123,14 @@ mod tests {
     }
 
     fn merges(sizes: &[u64]) -> Vec<(usize, usize)> {
-        MergeRun::all(&log(sizes), MergeLimits::NORMAL)
+        MergeRun::all(&log(sizes), MergeLimits::NORMAL, &[])
             .iter()
             .map(|merge| (merge.first, merge.count))
             .collect()
     }
 
     fn best(sizes: &[u64]) -> Option<(usize, usize)> {
-        MergeRun::best(&log(sizes), MergeLimits::NORMAL, |_| false)
+        MergeRun::best(&log(sizes), MergeLimits::NORMAL, &[], |_| false)
             .map(|merge| (merge.first, merge.count))
     }
 
@@ -1057,7 +1153,7 @@ mod tests {
     fn given_a_run_broken_by_a_healthy_segment_when_selecting_should_merge_each_side_alone() {
         let sizes = [MIB, MIB, 48 * MIB, MIB, MIB, MIB];
 
-        let found = MergeRun::all(&log(&sizes), MergeLimits::NORMAL);
+        let found = MergeRun::all(&log(&sizes), MergeLimits::NORMAL, &[]);
 
         assert_eq!(
             found,
@@ -1083,7 +1179,11 @@ mod tests {
         // 20 + 20 + 24 fills a segment to the byte, and one more would not.
         assert_eq!(merges(&[20 * MIB, 20 * MIB, 24 * MIB, MIB, MIB]), [(0, 3)]);
         assert_eq!(merges(&[20 * MIB, 20 * MIB, 24 * MIB + 1, MIB]), [(0, 2)]);
-        let found = MergeRun::all(&log(&[31 * MIB, 31 * MIB, 31 * MIB]), MergeLimits::NORMAL);
+        let found = MergeRun::all(
+            &log(&[31 * MIB, 31 * MIB, 31 * MIB]),
+            MergeLimits::NORMAL,
+            &[],
+        );
         assert_eq!(found[0].bytes, 62 * MIB);
         assert_eq!(found[0].reclaim(), 1);
     }
@@ -1093,6 +1193,46 @@ mod tests {
         let sizes = vec![1; REPLACE_SOURCES_MAX + 5];
 
         assert_eq!(merges(&sizes), [(0, REPLACE_SOURCES_MAX)]);
+    }
+
+    fn merges_without(sizes: &[u64], expired: &[(u64, u64)]) -> Vec<(usize, usize)> {
+        MergeRun::all(&log(sizes), MergeLimits::NORMAL, expired)
+            .iter()
+            .map(|merge| (merge.first, merge.count))
+            .collect()
+    }
+
+    #[test]
+    fn given_expired_keys_of_the_longest_merges_when_selecting_should_take_the_next_shorter_one() {
+        let sizes = vec![1; REPLACE_SOURCES_MAX + 5];
+        let last = REPLACE_SOURCES_MAX as u64 - 1;
+
+        assert_eq!(
+            merges_without(&sizes, &[(0, last)]),
+            [(0, REPLACE_SOURCES_MAX - 1)]
+        );
+        assert_eq!(
+            merges_without(&sizes, &[(0, last - 1), (0, last)]),
+            [(0, REPLACE_SOURCES_MAX - 2)]
+        );
+        let shorter = MergeRun::all(&log(&sizes), MergeLimits::NORMAL, &[(0, last)]);
+        assert_eq!(shorter[0].bytes, last);
+    }
+
+    #[test]
+    fn given_expired_keys_of_every_merge_from_a_segment_when_selecting_should_start_at_the_next() {
+        let sizes = [31 * MIB, 31 * MIB, 31 * MIB];
+
+        assert_eq!(merges_without(&sizes, &[(0, 1)]), [(1, 2)]);
+        assert_eq!(merges_without(&sizes, &[(0, 1), (1, 2)]), []);
+    }
+
+    #[test]
+    fn given_an_expired_key_of_one_run_when_selecting_should_leave_the_merge_of_another_as_it_is() {
+        let sizes = [MIB, MIB, MIB, 48 * MIB, MIB, MIB];
+
+        assert_eq!(merges_without(&sizes, &[(4, 5)]), [(0, 3)]);
+        assert_eq!(merges_without(&sizes, &[(0, 1)]), [(0, 3), (4, 2)]);
     }
 
     #[test]
@@ -1114,7 +1254,7 @@ mod tests {
         let sizes = [MIB, MIB, 48 * MIB, MIB, MIB, MIB];
         let segments = log(&sizes);
 
-        let found = MergeRun::best(&segments, MergeLimits::NORMAL, |sources| {
+        let found = MergeRun::best(&segments, MergeLimits::NORMAL, &[], |sources| {
             sources.iter().any(|segment| segment.start_offset == 4)
         });
 
@@ -1122,7 +1262,7 @@ mod tests {
     }
 
     fn relieving(sizes: &[u64]) -> Option<(usize, usize)> {
-        MergeRun::relieving(&log(sizes), |_| false).map(|merge| (merge.first, merge.count))
+        MergeRun::relieving(&log(sizes), &[], |_| false).map(|merge| (merge.first, merge.count))
     }
 
     #[test]
@@ -1152,7 +1292,7 @@ mod tests {
             output_max: 128 * MIB,
         };
 
-        let found: Vec<(usize, usize)> = MergeRun::all(&log(&sizes), limits)
+        let found: Vec<(usize, usize)> = MergeRun::all(&log(&sizes), limits, &[])
             .iter()
             .map(|merge| (merge.first, merge.count))
             .collect();
@@ -1196,7 +1336,8 @@ mod tests {
         assert_eq!(relieving(&[half, half, half]), None);
         assert_eq!(relieving(&[half - 1, half - 1, half - 1]), Some((0, 2)));
         assert_eq!(relieving(&[half - 1, half + 1, half - 1]), None);
-        let merged = MergeRun::relieving(&log(&[half - 1, half - 1, half - 1]), |_| false).unwrap();
+        let merged =
+            MergeRun::relieving(&log(&[half - 1, half - 1, half - 1]), &[], |_| false).unwrap();
         assert!(merged.bytes <= LONG_TERM_MERGE_PRESSURE_BYTES);
     }
 
@@ -1205,7 +1346,7 @@ mod tests {
         let sizes = [MIB, MIB, 40 * MIB, 40 * MIB];
         let segments = log(&sizes);
 
-        let found = MergeRun::relieving(&segments, |sources| {
+        let found = MergeRun::relieving(&segments, &[], |sources| {
             sources.iter().any(|segment| segment.start_offset == 1)
         });
 
@@ -1282,7 +1423,7 @@ mod tests {
     /// Copy an object of `bytes` that the log committed as `source`.
     async fn copied(bytes: &[u8], source: &ManifestSegment) -> Result<Vec<u8>, MergeError> {
         let store = iggy_object_store::MemoryStore::new();
-        store
+        let _: iggy_object_store::PutOutcome = store
             .put(
                 "source",
                 iggy_object_store::PutBody::from_bytes(bytes.to_vec()),

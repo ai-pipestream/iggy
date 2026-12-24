@@ -26,7 +26,6 @@ use crate::{
     Consensus, GroupConfiguration, GroupRole, LearnerSet, Pipeline, PlaneKind, PrepareLogEvent,
     ReplicaLogContext, ReplicaSet, SimEventKind, ViewChangeReason, emit_sim_event,
 };
-
 use iggy_binary_protocol::{
     Command, ConsensusHeader, DoViewChangeHeader, PrepareHeader, ReplyHeader,
 };
@@ -38,12 +37,15 @@ use std::cell::Ref;
 use std::time::Duration;
 
 impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
+    /// Member index of `view`'s primary: views rotate the primary role
+    /// through the members in member order.
     #[must_use]
-    // cast_lossless: `u32::from()` unavailable in const fn.
-    // cast_possible_truncation: modulo by replica_count (u8) guarantees result fits in u8.
-    #[allow(clippy::cast_lossless, clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the remainder of a division by `replica_count`, a `u8`, is below `replica_count`"
+    )]
     pub const fn primary_index(&self, view: u32) -> u8 {
-        (view % self.replica_count as u32) as u8
+        (view % self.replica_count.get() as u32) as u8
     }
 
     /// Node id of `view`'s primary, for anything addressed outside the group.
@@ -52,39 +54,50 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.member_node(self.primary_index(view))
     }
 
+    /// The primary index this replica names to clients and peers: that of the
+    /// current view, or `None` while this replica is primary-by-index but is
+    /// not acting (ceded at boot, not in `Normal`, or behind a newer view).
     #[must_use]
-    pub const fn advertised_primary_index(&self) -> Option<u8> {
-        if self.has_ceded_primaryship() && self.is_primary() {
+    pub fn advertised_primary_node(&self) -> Option<u8> {
+        if self.is_primary() && (!self.is_acting_primary() || self.has_observed_newer_view()) {
             None
         } else {
-            Some(self.primary_index(self.view()))
+            Some(self.primary_node(self.view()))
         }
     }
 
+    /// Whether the current view makes this replica its primary. View math
+    /// only: status and a ceded primaryship do not count.
     #[must_use]
     pub const fn is_primary(&self) -> bool {
-        self.primary_index(self.view.get()) == self.replica
+        self.primary_index(self.view.get()) == self.replica.get()
     }
 
     /// The primary of a Normal view, unless it ceded at boot
     /// (`init_as_backup`): then it is a backup by role however the view math
     /// reads, so it neither retransmits prepares nor announces commits.
-    pub(crate) fn is_acting_primary(&self) -> bool {
+    #[must_use]
+    pub fn is_acting_primary(&self) -> bool {
         self.is_primary() && self.status.get() == Status::Normal && !self.ceded_primaryship.get()
     }
 
-    /// Ask the partition quorum to elect node `target_node` in the next view
+    /// Ask the group's quorum to elect node `target_node` in the next view
     /// assigned to it. Only the primary can: its `StartViewChange` leaves its
     /// view, so its backups follow it, while that of a backup is only a vote.
     /// Refusal leaves consensus unchanged.
     /// The caller fences the incarnation, drains history work, refreshes the DVC
     /// suffix and persists the new view before dispatching the returned actions.
+    ///
+    /// The metadata group takes the same view change a primary timeout starts,
+    /// only earlier and aimed. It asks for an empty pipeline as well, so the
+    /// view it leaves has nothing in flight for the next primary to settle.
     pub fn request_primary_transfer(&self, expected_view: u32, target_node: u8) -> Vec<VsrAction> {
         let view = self.view();
-        let Some(target) = self.members.member(target_node) else {
+        let Some(target) = self.members.get().member(target_node) else {
             return Vec::new();
         };
-        if self.group == METADATA_GROUP
+        let metadata = self.group == METADATA_GROUP;
+        if (metadata && !self.pipeline_is_empty())
             || view != expected_view
             || !self.is_acting_primary()
             || self.is_transferring()
@@ -100,16 +113,17 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         if target == primary {
             return Vec::new();
         }
-        let replicas = u32::from(self.replica_count);
+        let replicas = u32::from(self.replica_count.get());
         let distance = (u32::from(target) + replicas - u32::from(primary)) % replicas;
         let Some(next_view) = view.checked_add(distance) else {
             return Vec::new();
         };
-        self.enter_view_change(
-            PlaneKind::Partitions,
-            next_view,
-            ViewChangeReason::PrimaryTransfer,
-        )
+        let plane = if metadata {
+            PlaneKind::Metadata
+        } else {
+            PlaneKind::Partitions
+        };
+        self.enter_view_change(plane, next_view, ViewChangeReason::PrimaryTransfer)
     }
 
     /// Advance `commit_max` - the highest op known to be committed by the cluster.
@@ -180,12 +194,91 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     #[must_use]
     pub fn in_sync_nodes(&self, lag_max: Duration) -> Option<u32> {
         self.in_sync_member_mask(lag_max).map(|mask| {
-            (0..self.replica_count)
+            (0..self.replica_count.get())
                 .filter(|member| mask & (1 << member) != 0)
-                .filter_map(|member| self.members.node(member))
+                .filter_map(|member| self.members.get().node(member))
                 .filter_map(|node| 1_u32.checked_shl(u32::from(node)))
                 .fold(0, |nodes, bit| nodes | bit)
         })
+    }
+
+    /// Nodes eligible for a maintenance stop. A backup must have answered
+    /// a heartbeat in this view within its current quorum window.
+    #[must_use]
+    pub fn confirmed_in_sync_nodes(&self, lag_max: Duration) -> Option<u32> {
+        self.in_sync_member_mask(lag_max).map(|mask| {
+            let now = self.now_ticks();
+            let window = self
+                .heartbeat_schedule
+                .get()
+                .quorum_window_ticks(self.group_idle.get());
+            let announcements = self.commit_announcements.borrow();
+            (0..self.replica_count.get())
+                .filter(|member| mask & (1 << member) != 0)
+                .filter(|&member| {
+                    if member == self.replica.get() {
+                        !self.acks_fenced()
+                    } else {
+                        announcements.replicas[usize::from(member)].recently_serving(now, window)
+                    }
+                })
+                .filter_map(|member| self.members.get().node(member))
+                .filter_map(|node| 1_u32.checked_shl(u32::from(node)))
+                .fold(0, |nodes, bit| nodes | bit)
+        })
+    }
+
+    /// Nodes confirmed in sync within `lag_max` that this primary knows to
+    /// hold `op` in its current view: a backup that acknowledged `op` or a
+    /// later op here, or any confirmed member when the view started with `op`
+    /// in its log. `None` unless this replica is the acting primary.
+    #[must_use]
+    pub fn confirmed_nodes_holding(&self, op: u64, lag_max: Duration) -> Option<u32> {
+        let confirmed = self.confirmed_in_sync_nodes(lag_max)?;
+        if op <= self.view_start_head.get() {
+            return Some(confirmed);
+        }
+        let members = self.members.get();
+        let announcements = self.commit_announcements.borrow();
+        let holding = (0..self.replica_count.get())
+            .filter(|&member| {
+                member == self.replica.get()
+                    || announcements
+                        .replicas
+                        .get(usize::from(member))
+                        .is_some_and(|progress| progress.acked >= op)
+            })
+            .filter_map(|member| members.node(member))
+            .filter_map(|node| 1_u32.checked_shl(u32::from(node)))
+            .fold(0, |nodes, bit| nodes | bit);
+        Some(confirmed & holding)
+    }
+
+    /// Earliest tick when a reported backup can lose its heartbeat confirmation
+    /// without another frame arriving. The primary has no reply deadline.
+    #[must_use]
+    pub fn confirmed_node_deadline(&self, reported: u32) -> Option<u64> {
+        let window = self
+            .heartbeat_schedule
+            .get()
+            .quorum_window_ticks(self.group_idle.get());
+        let members = self.members.get();
+        let announcements = self.commit_announcements.borrow();
+        (0..self.replica_count.get())
+            .filter(|&member| member != self.replica.get())
+            .filter(|&member| {
+                members
+                    .node(member)
+                    .and_then(|node| 1_u32.checked_shl(u32::from(node)))
+                    .is_some_and(|bit| reported & bit != 0)
+            })
+            .filter_map(|member| {
+                announcements.replicas[usize::from(member)]
+                    .service_reply
+                    .and_then(|(sent, serving)| serving.then_some(sent))
+            })
+            .min()
+            .map(|tick| tick.saturating_add(window))
     }
 
     /// Whether [`Self::in_sync_members`] can lose a member with no frame and
@@ -193,12 +286,20 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// point for less than `lag_max`.
     #[must_use]
     pub fn member_lag_pending(&self, lag_max: Duration) -> bool {
-        self.is_acting_primary()
-            && self.commit_announcements.borrow().lag_pending(
-                self.replica,
-                self.message_bus.monotonic_micros(),
-                u64::try_from(lag_max.as_micros()).unwrap_or(u64::MAX),
-            )
+        self.member_lag_deadline(lag_max).is_some()
+    }
+
+    /// Monotonic microseconds of the next change to the in-sync mask without a frame.
+    #[must_use]
+    pub fn member_lag_deadline(&self, lag_max: Duration) -> Option<u64> {
+        if !self.is_acting_primary() {
+            return None;
+        }
+        self.commit_announcements.borrow().lag_deadline(
+            self.replica.get(),
+            self.message_bus.monotonic_micros(),
+            u64::try_from(lag_max.as_micros()).unwrap_or(u64::MAX),
+        )
     }
 
     /// The in-sync members as a mask of member indices.
@@ -210,9 +311,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let lag_max = u64::try_from(lag_max.as_micros()).unwrap_or(u64::MAX);
         let unreachable = self.member_unreachable.get();
         let announcements = self.commit_announcements.borrow();
-        let mask = (0..self.replica_count)
+        let mask = (0..self.replica_count.get())
             .filter(|member| {
-                *member == self.replica
+                *member == self.replica.get()
                     || !(unreachable & (1 << member) != 0
                         || announcements.lagging(*member, now, lag_max))
             })
@@ -251,21 +352,21 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// Replicas that must ack before an op is committed; see [`quorum_replication`].
     #[must_use]
     pub const fn quorum_replication(&self) -> usize {
-        quorum_replication(self.replica_count)
+        quorum_replication(self.replica_count.get())
     }
 
     /// Replicas that must send a `DoViewChange` before a view can start; see
     /// [`quorum_view_change`].
     #[must_use]
     pub const fn quorum_view_change(&self) -> usize {
-        quorum_view_change(self.replica_count)
+        quorum_view_change(self.replica_count.get())
     }
 
     /// Nacks required to prove an op was never committed. See
     /// [`quorum_nack_prepare`].
     #[must_use]
     pub const fn quorum_nack_prepare(&self) -> usize {
-        quorum_nack_prepare(self.replica_count)
+        quorum_nack_prepare(self.replica_count.get())
     }
 
     /// Highest op locally executed (state machine applied, client table updated).
@@ -274,6 +375,10 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.commit_min.get()
     }
 
+    /// The sealed `DoViewChange` frame that `action` describes, stamped with
+    /// this replica's identity, incarnation and history flags. `None` when
+    /// `action` is not [`VsrAction::SendDoViewChange`] or the frame would not
+    /// fit a `u32` size.
     pub fn do_view_change_frame(&self, action: &VsrAction) -> Option<Message<DoViewChangeHeader>> {
         let VsrAction::SendDoViewChange {
             view,
@@ -307,6 +412,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let msg = msg.transmute_header(|_, h: &mut DoViewChangeHeader| {
             h.command = Command::DoViewChange;
             h.partition_incarnation = self.partition_incarnation();
+            h.configuration_epoch = self.configuration_epoch();
             h.cluster = self.cluster();
             h.replica = self.replica();
             h.view = *view;
@@ -344,34 +450,48 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.commit_max.get()
     }
 
+    /// This replica's member index in the group, not its node id. A learner
+    /// holds no member index and reads `u8::MAX`.
     #[must_use]
     pub const fn replica(&self) -> u8 {
-        self.replica
+        self.replica.get()
     }
 
     /// This replica's cluster node id.
     #[must_use]
     pub fn node_id(&self) -> u8 {
         self.installed.borrow().as_ref().map_or_else(
-            || self.member_node(self.replica),
+            || self.member_node(self.replica.get()),
             |installed| installed.node,
         )
     }
 
+    /// The voting members of the group: node ids in member order.
     #[must_use]
-    pub const fn members(&self) -> &ReplicaSet {
-        &self.members
+    pub const fn members(&self) -> ReplicaSet {
+        self.members.get()
     }
 
     /// The group's ordered voters with their storage incarnations.
     #[must_use]
     pub fn configuration(&self) -> GroupConfiguration {
         self.installed.borrow().as_ref().map_or_else(
-            || GroupConfiguration::derived(self.members),
+            || GroupConfiguration::derived(self.members.get()),
             |installed| installed.configuration,
         )
     }
 
+    /// Epoch of the installed voters, the value every frame of this group carries.
+    #[must_use]
+    pub fn configuration_epoch(&self) -> u64 {
+        self.installed
+            .borrow()
+            .as_ref()
+            .map_or(0, |installed| u64::from(installed.configuration.epoch()))
+    }
+
+    /// The learners of the installed configuration, empty while none is
+    /// installed. The returned guard borrows the configuration cell.
     #[must_use]
     pub fn learners(&self) -> Ref<'_, LearnerSet> {
         static EMPTY: LearnerSet = LearnerSet::EMPTY;
@@ -388,6 +508,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.installed.borrow().as_ref().map_or_else(
             || {
                 self.members
+                    .get()
                     .member(node)
                     .map(|member| GroupRole::Voter { member })
             },
@@ -398,7 +519,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// Whether this replica copies the group without a member index.
     #[must_use]
     pub const fn is_learner(&self) -> bool {
-        self.replica == LEARNER_MEMBER
+        self.replica.get() == LEARNER_MEMBER
     }
 
     /// The [`configuration_installs`](super::configuration_installs) value the installed
@@ -418,19 +539,21 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// If a learner is a voter of this group, or this replica is a learner
     /// that `learners` leaves out.
     pub fn register_learners(&self, learners: LearnerSet) -> Result<(), ConfigurationInstallError> {
-        Self::check_learner_roles(self.members, &learners)?;
+        Self::check_learner_roles(self.members.get(), &learners)?;
         let node = self.node_id();
         if self.is_learner() && learners.learner(node).is_none() {
             return Err(ConfigurationInstallError::NotInGroup { node });
         }
+        self.commit_announcements.borrow_mut().learners = 0;
         let mut installed = self.installed.borrow_mut();
         match installed.as_mut() {
             Some(installed) => installed.learners = learners,
             None if learners.is_empty() => {}
             None => {
                 *installed = Some(Box::new(InstalledConfiguration {
-                    configuration: GroupConfiguration::derived(self.members),
+                    configuration: GroupConfiguration::derived(self.members.get()),
                     learners,
+                    entry_view: None,
                     installed_at: 0,
                     node,
                 }));
@@ -458,20 +581,28 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// # Panics
     /// If `member` is not below [`Self::replica_count`].
     #[must_use]
+    #[expect(
+        clippy::panic,
+        reason = "callers derive `member` from this group's size, so an index outside \
+                  `members` is a replica bug that must stop it"
+    )]
     pub fn member_node(&self, member: u8) -> u8 {
-        self.members.node(member).unwrap_or_else(|| {
+        self.members.get().node(member).unwrap_or_else(|| {
             panic!(
                 "member {member} outside group {:#x} of {}",
-                self.group, self.replica_count
+                self.group,
+                self.replica_count.get()
             )
         })
     }
 
+    /// Hands out op numbers. Its current sequence is the op head of the log.
     #[must_use]
     pub const fn sequencer(&self) -> &LocalSequencer {
         &self.sequencer
     }
 
+    /// The current view. It only grows.
     #[must_use]
     pub const fn view(&self) -> u32 {
         self.view.get()
@@ -484,6 +615,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.recovery_barrier.get()
     }
 
+    /// Arm [`Self::recovery_barrier`] at `required_commit`, or disarm it with
+    /// `0`.
     pub fn set_recovery_barrier(&self, required_commit: u64) {
         self.recovery_barrier.set(required_commit);
     }
@@ -537,6 +670,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.recovery_deadline.get()
     }
 
+    /// Set [`Self::recovery_deadline`]. Arm it together with the barrier.
     pub fn set_recovery_deadline(&self, deadline: Duration) {
         self.recovery_deadline.set(deadline);
     }
@@ -548,11 +682,14 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.commit_min.get() >= self.view_start_head.get()
     }
 
+    /// Move to `view` and point the view-change votes at it, without a view
+    /// change. For restore and tests, before the replica serves.
     pub fn set_view(&mut self, view: u32) {
         self.view.set(view);
         self.start_view_change_view.set(view);
     }
 
+    /// Normal, view change or recovering.
     #[must_use]
     pub const fn status(&self) -> Status {
         self.status.get()
@@ -589,6 +726,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.pipeline.borrow().is_full()
     }
 
+    /// Whether both pipeline queues are empty.
     #[must_use]
     pub fn pipeline_is_empty(&self) -> bool {
         self.pipeline.borrow().is_empty()
@@ -613,6 +751,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.pipeline.borrow().has_message_from_client(client_id)
     }
 
+    /// Session, request number and operation of the request of `client_id`
+    /// that either pipeline queue holds, if any.
     #[must_use]
     pub fn pending_request(
         &self,
@@ -801,6 +941,61 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         PrepareRollback::Unwound
     }
 
+    /// Unwind the pipelined suffix from `header.op` through the current
+    /// sequencer head when a primary prepare stops before its WAL append
+    /// (for example because the superblock does not hold the view state yet).
+    ///
+    /// Safe only when the caller holds the journal gate and no op at or above
+    /// `header.op` has reached the WAL. Every check runs before any mutation;
+    /// only [`PrepareRollback::Unwound`] mutates state.
+    pub fn rollback_pipelined_from(&self, header: &PrepareHeader) -> PrepareRollback {
+        if !self.is_primary() {
+            return PrepareRollback::NotPreAdvanced;
+        }
+        if header.view != self.view.get() || !self.is_normal() {
+            return PrepareRollback::Superseded {
+                view: self.view.get(),
+            };
+        }
+        let sequence = self.sequencer.current_sequence();
+        if sequence < header.op {
+            return PrepareRollback::Overtaken { sequence };
+        }
+        let mut pipeline = self.pipeline.borrow_mut();
+        if sequence
+            .checked_add(1)
+            .is_some_and(|next| pipeline.entry_by_op(next).is_some())
+        {
+            return PrepareRollback::TailMismatch;
+        }
+        let mut expected_parent = header.parent;
+        for op in header.op..=sequence {
+            let Some(entry) = pipeline.entry_by_op(op) else {
+                return PrepareRollback::TailMismatch;
+            };
+            let entry_header = entry.header;
+            if entry_header.view != header.view || entry_header.parent != expected_parent {
+                return PrepareRollback::TailMismatch;
+            }
+            if op == header.op && entry_header.checksum != header.checksum {
+                return PrepareRollback::TailMismatch;
+            }
+            expected_parent = entry_header.checksum;
+        }
+        let mut checksum = expected_parent;
+        for op in (header.op..=sequence).rev() {
+            let Some(removed) = pipeline.remove_tail(op, checksum) else {
+                return PrepareRollback::TailMismatch;
+            };
+            checksum = removed.header.parent;
+        }
+        drop(pipeline);
+        self.sequencer.set_sequence(header.op.saturating_sub(1));
+        self.set_last_prepare_checksum(header.parent);
+        self.sync_prepare_timeout();
+        PrepareRollback::Unwound
+    }
+
     /// Push `message` with in-band reply subscriber.
     ///
     /// Like [`Consensus::pipeline_message`], but entry is built via
@@ -861,16 +1056,20 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.push_prepare_entry(plane, message, entry);
     }
 
+    /// Id of the cluster, stamped on every frame this replica builds.
     #[must_use]
     pub const fn cluster(&self) -> u128 {
         self.cluster
     }
 
+    /// Number of voting members, the length of [`Self::members`].
     #[must_use]
     pub const fn replica_count(&self) -> u8 {
-        self.replica_count
+        self.replica_count.get()
     }
 
+    /// Namespace of the group: `METADATA_GROUP`, or the packed id of a
+    /// partition.
     #[must_use]
     pub const fn group(&self) -> u64 {
         self.group
@@ -881,16 +1080,22 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.partition_incarnation.set(partition_incarnation);
     }
 
+    /// Metadata creation revision of the partition, zero for the metadata
+    /// group. See [`Self::set_partition_incarnation`].
     #[must_use]
     pub const fn partition_incarnation(&self) -> u64 {
         self.partition_incarnation.get()
     }
 
+    /// Checksum of the prepare at the sequencer's op, which the next prepare
+    /// stamps as its `parent`. Zero for an empty log.
     #[must_use]
     pub const fn last_prepare_checksum(&self) -> u128 {
         self.last_prepare_checksum.get()
     }
 
+    /// Move the hash-chain head of [`Self::last_prepare_checksum`]. Callers
+    /// move it together with the sequencer, so both describe one op.
     pub fn set_last_prepare_checksum(&self, checksum: u128) {
         self.last_prepare_checksum.set(checksum);
     }

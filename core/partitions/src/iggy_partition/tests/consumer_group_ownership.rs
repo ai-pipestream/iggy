@@ -99,6 +99,7 @@ async fn given_idle_owner_when_polled_or_view_changed_should_require_drain_evide
     partition.complete_poll(read).unwrap();
     assert!(!partition.consumer_group_drained(GROUP_ID));
     partition.consensus.set_view(1);
+    partition.consensus.mark_superblock_durable(1, 0);
     partition.resynchronize_consumer_offset_reservations();
     assert!(!partition.consumer_group_drained(GROUP_ID));
     install_test_owner(&mut partition, GROUP_ID, CLIENT_ID).await;
@@ -217,6 +218,7 @@ async fn unapplied_installs_after_view_change(
         partition.on_replicate(prepare).await;
     }
     partition.consensus.set_view(1);
+    partition.consensus.mark_superblock_durable(1, 0);
     first
 }
 
@@ -654,8 +656,9 @@ async fn given_shared_flag_when_fences_publish_should_raise_it() {
     const METADATA_OP: u64 = 10;
     let config = repair_config();
     let mut partition = test_partition();
-    let published = Rc::new(Cell::new(false));
-    partition.set_fence_published_flag(Rc::clone(&published));
+    let signals = Rc::new(crate::types::CommitSignals::default());
+    partition.set_commit_signals(Rc::clone(&signals));
+    let published = &signals.fence_published;
 
     let installation = next_test_installation(&partition, GROUP_ID, CLIENT_ID);
     partition
@@ -1501,6 +1504,7 @@ async fn given_unapplied_catalog_retiring_group_when_its_durable_offset_is_delet
     let catalog_op = prepare.header().op;
     partition.on_replicate(prepare).await;
     partition.consensus.set_view(1);
+    partition.consensus.mark_superblock_durable(1, 0);
 
     partition
         .on_request(fenced_group_offset_delete(&fence), None)

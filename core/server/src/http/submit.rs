@@ -38,7 +38,8 @@ use tracing::warn;
 
 use crate::dispatch::ClientOrigin;
 use crate::dispatch::partition::{
-    PartitionAdmission, dispatch_partition_request, resolve_delete_segments_truncate,
+    PartitionAdmission, PartitionRequester, dispatch_partition_request,
+    resolve_delete_segments_truncate,
 };
 use crate::dispatch::session_ops::submit_logout_on_owner;
 use crate::dispatch::submit::{
@@ -144,7 +145,7 @@ pub(in crate::http) async fn submit_committed(
         }
         // A failed send means the handler died mid-await; the submit itself
         // already completed, which is the invariant that matters.
-        let _ = result_slot.send(result);
+        let _: Option<()> = result_slot.send(result).ok();
     })
     .detach();
     // `Canceled` = the task was dropped before sending (runtime teardown), a
@@ -212,6 +213,10 @@ pub(in crate::http) async fn submit_committed(
 /// after the gate is released, and it ends at `partition_wait_end` at the
 /// latest. The create is committed by then, so the reply leaves unchanged and
 /// a request that follows it can find a partition that is not built yet.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "a submit is answered with a `Reply` or an `Eviction`, and every other `Command` is refused as `InvalidCommand`"
+)]
 async fn submit_gated(
     shard: &Rc<ServerShard>,
     cluster: &ClusterConfig,
@@ -221,7 +226,7 @@ async fn submit_gated(
     partition_wait_end: Instant,
 ) -> Result<(RoutedRequestHeader, Message<GenericHeader>, Option<String>), WriteError> {
     let mut next_request_id = session.gate.lock().await;
-    ensure_active_user(shard, session.user_id, &session.credential)
+    let _: u64 = ensure_active_user(shard, session.user_id, &session.credential)
         .map_err(WriteError::Rejected)?;
     // Burn the id at stamp time: every exit below (rewrite rejection,
     // unresolved delete-segments, unanswered submit, exhausted transient
@@ -240,28 +245,19 @@ async fn submit_gated(
     );
     let (message, raw_token) =
         http_chain(shard, session.user_id, cluster, message).map_err(WriteError::Rejected)?;
+    let deadline = Instant::now() + TRANSIENT_RETRY_DEADLINE;
     // `DeleteSegments` is not itself a consensus op: resolve it to the metadata
     // `TruncatePartition` that commits the trim before it reaches consensus,
     // mirroring the TCP dispatch. The truncate rides this session's burned
     // gate id; an unresolved namespace releases the gate with the id already
     // spent, like a rejected rewrite.
     let message = if message.header().operation == Operation::DeleteSegments {
-        let template = *message.header();
-        resolve_delete_segments_truncate(
-            shard,
-            &template,
-            session.client_id,
-            session.session,
-            request_body(&message),
-        )
-        .await
-        .map_err(WriteError::Rejected)?
+        resolve_delete_segments_with_retry(shard, session, &message, deadline).await?
     } else {
         message
     };
     let request_header = *message.header();
     let create = PartitionCreate::named_by(&message);
-    let deadline = Instant::now() + TRANSIENT_RETRY_DEADLINE;
     let mut request = message;
     let mut saw_not_committed = false;
     let reply = loop {
@@ -338,16 +334,51 @@ async fn submit_gated(
             if let Some(create) = &create {
                 // A wait that ends here drops its reply receivers only: the
                 // owners end their holds as they do after a read timeout.
-                let _ = compio::time::timeout(
+                let _: Option<()> = compio::time::timeout(
                     partition_wait_end.saturating_duration_since(Instant::now()),
                     await_created_partitions(shard, create, &reply),
                 )
-                .await;
+                .await
+                .ok();
             }
             Ok((request_header, reply, raw_token))
         }
         Command::Eviction => Err(WriteError::Evicted(eviction_error(&reply))),
         _ => Err(WriteError::Rejected(IggyError::InvalidCommand)),
+    }
+}
+
+/// Resolve an HTTP `DeleteSegments` request into its metadata `TruncatePartition`
+/// message, retrying transient pre-consensus refusals within `deadline`.
+async fn resolve_delete_segments_with_retry(
+    shard: &Rc<ServerShard>,
+    session: &HttpSession,
+    message: &Message<RoutedRequestHeader>,
+    deadline: Instant,
+) -> Result<Message<RoutedRequestHeader>, WriteError> {
+    let template = *message.header();
+    loop {
+        match resolve_delete_segments_truncate(
+            shard,
+            &template,
+            session.client_id,
+            session.session,
+            request_body(message),
+        )
+        .await
+        {
+            Ok(resolved) => return Ok(resolved),
+            Err(IggyError::TransientNotAccepted) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(WriteError::Rejected(IggyError::TransientNotAccepted));
+                }
+                compio::time::sleep(TRANSIENT_RETRY_INTERVAL.min(remaining)).await;
+                let _: u64 = ensure_active_user(shard, session.user_id, &session.credential)
+                    .map_err(WriteError::Rejected)?;
+            }
+            Err(error) => return Err(WriteError::Rejected(error)),
+        }
     }
 }
 
@@ -392,7 +423,8 @@ pub(in crate::http) async fn logout_session(state: &HttpInner, session: &Rc<Http
     compio::runtime::spawn(async move {
         let result =
             submit_logout_on_owner(&shard, vsr_client_id, vsr_session, LOGOUT_REQUEST_ID).await;
-        let _ = result_slot.send(result);
+        // A failed send means the handler was dropped; the Logout still ran.
+        let _: Option<()> = result_slot.send(result).ok();
     })
     .detach();
     match done.await {
@@ -455,19 +487,38 @@ pub(in crate::http) async fn partition_write_replicated(
     deadline: Instant,
 ) -> Result<(Frozen<MESSAGE_ALIGN>, ReplyHeader), PartitionWriteError> {
     partition_write(
-        state, session, operation, body, namespace, context, deadline, &mut None,
+        state,
+        session,
+        PartitionWrite {
+            operation,
+            body,
+            namespace,
+            context,
+        },
+        deadline,
+        &mut None,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+/// One write to a partition: its operation, its body, and the partition and
+/// metadata it was resolved against.
+struct PartitionWrite<'a> {
+    operation: Operation,
+    body: &'a [u8],
+    namespace: IggyNamespace,
+    context: PartitionContext,
+}
+
 async fn partition_write(
     state: &HttpInner,
     session: &HttpSession,
-    operation: Operation,
-    body: &[u8],
-    namespace: IggyNamespace,
-    context: PartitionContext,
+    PartitionWrite {
+        operation,
+        body,
+        namespace,
+        context,
+    }: PartitionWrite<'_>,
     deadline: Instant,
     dispatched: &mut Option<oneshot::Sender<Result<(), PartitionWriteError>>>,
 ) -> Result<(Frozen<MESSAGE_ALIGN>, ReplyHeader), PartitionWriteError> {
@@ -485,7 +536,7 @@ async fn partition_write(
     ensure_in_process_reply_target(state, session);
     let request_id = {
         let mut next_id = session.data_gate.lock().await;
-        ensure_active_user(&state.shard, session.user_id, &session.credential)
+        let _: u64 = ensure_active_user(&state.shard, session.user_id, &session.credential)
             .map_err(PartitionWriteError::Rejected)?;
         let request_id = *next_id;
         *next_id = next_id
@@ -526,10 +577,12 @@ async fn partition_write(
             let admission = dispatch_partition_request(
                 &state.shard,
                 message,
-                session.client_id,
-                session.session,
-                ClientOrigin::capture(&state.shard.bus, session.client_id),
-                Some(session.user_id),
+                PartitionRequester {
+                    vsr_client_id: session.client_id,
+                    bound_session: session.session,
+                    origin: ClientOrigin::capture(&state.shard.bus, session.client_id),
+                    acting_user_id: Some(session.user_id),
+                },
                 Some((session.client_id, attachment)),
                 Some(namespace),
                 None,
@@ -538,7 +591,9 @@ async fn partition_write(
             admitted = admission == PartitionAdmission::Admitted;
             // A deny is already in the reply slot, so NoAck answers it below.
             if admitted && let Some(dispatched) = dispatched.take() {
-                let _ = dispatched.send(Ok(()));
+                // A failed send means the caller stopped waiting; the write
+                // goes on.
+                let _: Option<()> = dispatched.send(Ok(())).ok();
             }
             receiver.await
         })
@@ -579,16 +634,19 @@ pub(in crate::http) async fn produce_unacked(
         let result = partition_write(
             &state,
             &session,
-            Operation::SendMessages,
-            &body,
-            namespace,
-            context,
+            PartitionWrite {
+                operation: Operation::SendMessages,
+                body: &body,
+                namespace,
+                context,
+            },
             deadline,
             &mut sent,
         )
         .await;
         if let Some(sent) = sent {
-            let _ = sent.send(result.map(|_| ()));
+            // A failed send means the caller stopped waiting.
+            let _: Option<()> = sent.send(result.map(|_| ())).ok();
         } else if let Err(error) = result {
             tracing::debug!(
                 ?error,
@@ -625,6 +683,10 @@ fn ensure_in_process_reply_target(state: &HttpInner, session: &HttpSession) {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use crate::consumer_group::lease::SessionActivity;
@@ -635,17 +697,22 @@ mod tests {
     use consensus::Plane;
     use futures::{FutureExt as _, poll};
     use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
+    use iggy_binary_protocol::requests::segments::DeleteSegmentsRequest;
     use iggy_binary_protocol::requests::streams::CreateStreamRequest;
     use iggy_binary_protocol::requests::topics::{
         CreateTopicRequest, CreateTopicWithAssignmentsRequest,
     };
     use iggy_binary_protocol::requests::users::login_register::CredentialProof;
     use iggy_binary_protocol::{
-        ConsumerSession, PrepareHeader, WireEncode, WireIdentifier, WireName, WireOptions,
+        ConsumerSession, PrepareHeader, WireDecode, WireEncode, WireIdentifier, WireName,
+        WireOptions,
     };
     use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
     use metadata::stm::StateMachine as _;
+    use metadata::stm::stream::TruncatePartitionRequest;
     use metadata::stm::user::{ROOT_USER_ACCESS_REVISION, ROOT_USER_CREATED_AT_MICROS};
+    use server_common::sharding::{PartitionLocation, ShardId};
+    use shard::shards_table::ShardsTable;
     use shard::{
         LifecycleFrame, PartitionRead, PartitionReadReply, Receiver, ShardFrame, shard_channel,
     };
@@ -815,6 +882,7 @@ mod tests {
                     consensus_group_id: 1,
                     members: Vec::new(),
                 }],
+                initial_segments_count: 1,
             };
             let fixture = Self {
                 state,
@@ -878,6 +946,91 @@ mod tests {
         }
     }
 
+    #[compio::test]
+    async fn given_a_lagging_owner_when_deleting_segments_should_retry_with_the_same_request() {
+        let fixture = PendingCreate::new();
+        let namespace = IggyNamespace::new(0, 0, 0);
+        let created_revision = fixture
+            .state
+            .shard
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .created_revision_for_namespace(namespace)
+            .unwrap();
+        fixture.state.shard.shards_table().insert(
+            namespace,
+            PartitionLocation::new(ShardId::new(0), created_revision),
+        );
+        let body = DeleteSegmentsRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(0),
+            partition_id: 0,
+            segments_count: 2,
+        }
+        .to_bytes();
+        let request = build_request_message(
+            Operation::DeleteSegments,
+            PendingCreate::CLIENT,
+            PendingCreate::SESSION,
+            FIRST_REQUEST_ID + 1,
+            &body,
+        );
+        let mut resolve = pin!(resolve_delete_segments_with_retry(
+            &fixture.state.shard,
+            &fixture.session,
+            &request,
+            Instant::now() + Duration::from_secs(2),
+        ));
+        let owner = async {
+            for lagging in [true, false] {
+                let ShardFrame::Lifecycle(LifecycleFrame::PartitionRead {
+                    read: PartitionRead::Primary,
+                    reply,
+                    ..
+                }) = fixture.owner_inbox.recv().await.unwrap()
+                else {
+                    panic!("expected a partition primary lookup");
+                };
+                reply
+                    .try_send(PartitionReadReply::Primary {
+                        configuration_epoch: 0,
+                        view: 0,
+                        primary: 0,
+                    })
+                    .unwrap();
+                let ShardFrame::Lifecycle(LifecycleFrame::PartitionRead {
+                    read: PartitionRead::ResolveSegmentDeleteOffset { count: 2 },
+                    reply: offset_reply,
+                    ..
+                }) = fixture.owner_inbox.recv().await.unwrap()
+                else {
+                    panic!("expected an offset lookup");
+                };
+                offset_reply
+                    .try_send(PartitionReadReply::SegmentDeleteOffset {
+                        up_to_offset: Some(if lagging { 7 } else { 17 }),
+                        lagging,
+                        created_revision,
+                    })
+                    .unwrap();
+            }
+        };
+        futures::select_biased! {
+            () = owner.fuse() => {},
+            _ = resolve.as_mut().fuse() => panic!("resolution finished before the retry"),
+        }
+        let Ok(resolved) = resolve.await else {
+            panic!("the second offset lookup should succeed")
+        };
+        assert_eq!(resolved.header().operation, Operation::TruncatePartition);
+        assert_eq!(resolved.header().request, request.header().request);
+        let truncate = TruncatePartitionRequest::decode_from(request_body(&resolved)).unwrap();
+        assert_eq!(truncate.up_to_offset, 17);
+        assert_eq!(truncate.expected_history, Some(created_revision));
+    }
+
     /// The owner shard of the new partition has not answered, so the create
     /// waits. The next write of the same login must not wait behind it.
     #[compio::test]
@@ -933,6 +1086,7 @@ mod tests {
 
         built
             .try_send(PartitionReadReply::Primary {
+                configuration_epoch: 0,
                 view: 0,
                 primary: 0,
             })
@@ -1001,6 +1155,7 @@ mod tests {
         };
         owner
             .try_send(PartitionReadReply::Primary {
+                configuration_epoch: 0,
                 view: 0,
                 primary: 0,
             })

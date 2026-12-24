@@ -15,12 +15,21 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
+
 use super::*;
 use crate::partition_placement_tests::{PlacementShard, insert, owner_with_repair_memory};
 
-use consensus::{PartitionsHandle, REPLICATION_BATCH_BYTES_MAX, ReplicationSend};
+use consensus::{
+    Learner, LearnerSet, PartitionsHandle, REPLICATION_BATCH_BYTES_MAX, ReplicationSend,
+    configuration_installs,
+};
 
 use iggy_binary_protocol::{ConsensusHeader, Operation, PrepareProgressHeader};
+use iggy_common::StorageIncarnation;
 
 use journal::prepare_journal::PrepareJournal;
 use message_bus::IggyMessageBus;
@@ -68,7 +77,7 @@ fn prepare(group: u64, op: u64) -> Message<PrepareHeader> {
     )
 }
 
-fn ready_reply(
+pub fn ready_reply(
     consensus: &VsrConsensus<Rc<IggyMessageBus>>,
     replica: u8,
     nonce: u64,
@@ -96,6 +105,102 @@ fn ready_reply(
 }
 
 #[compio::test]
+async fn given_a_learner_confirmation_when_binding_its_sender_should_only_credit_the_registered_learner()
+ {
+    const LEARNER: u8 = 3;
+    const STRANGER: u8 = 4;
+    let (shard, _) = recording_shard();
+    let namespace = insert(&shard, 0, 1, 0);
+    let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
+    let consensus = partition.consensus();
+    let learners = LearnerSet::new(
+        &consensus.members(),
+        &[Learner {
+            node: LEARNER,
+            incarnation: StorageIncarnation::from(1),
+        }],
+    )
+    .unwrap();
+    consensus.register_learners(learners.clone()).unwrap();
+    let origin = |link_node| FrameOrigin {
+        link_node,
+        queued_at: configuration_installs(),
+        link: None,
+    };
+    let progress = |replica, applied| {
+        MessageBag::PrepareProgress(ready_reply(consensus, replica, 0, 0, applied))
+    };
+    for (node, replica, applied) in [
+        (STRANGER, u8::MAX, 0),
+        (LEARNER, 1, 0),
+        (LEARNER, u8::MAX, 1),
+    ] {
+        shard
+            .on_replica_frame(progress(replica, applied), origin(node))
+            .await;
+        assert!(!partition.learner_staged(LEARNER, 0));
+        assert!(!partition.learner_staged(STRANGER, 0));
+    }
+
+    for (view, incarnation, ready) in [(1, 1, 1), (0, 0, 1), (0, 1, 0)] {
+        let frame = ready_reply(consensus, u8::MAX, 0, 0, 0).transmute_header(
+            |original, header: &mut PrepareProgressHeader| {
+                *header = original;
+                header.view = view;
+                header.partition_incarnation = incarnation;
+                header.ready = ready;
+                header.seal();
+            },
+        );
+        shard
+            .on_replica_frame(MessageBag::PrepareProgress(frame), origin(LEARNER))
+            .await;
+        assert!(
+            !partition.learner_staged(LEARNER, 0),
+            "view {view}, incarnation {incarnation}, ready {ready}"
+        );
+    }
+
+    let backup = insert(&shard, 1, 1, 1);
+    let backup = shard.plane.partitions().get_by_ns(&backup).unwrap();
+    backup.consensus().register_learners(learners).unwrap();
+    let reply = ready_reply(backup.consensus(), u8::MAX, 0, 0, 0);
+    shard
+        .on_replica_frame(MessageBag::PrepareProgress(reply), origin(LEARNER))
+        .await;
+    assert!(
+        !backup.learner_staged(LEARNER, 0),
+        "only a primary credits progress"
+    );
+
+    shard
+        .on_replica_frame(progress(u8::MAX, 0), origin(LEARNER))
+        .await;
+    assert!(partition.learner_staged(LEARNER, 0));
+}
+
+#[compio::test]
+async fn given_a_waiting_transfer_when_the_front_group_leaves_should_admit_the_next_group_immediately()
+ {
+    let (shard, _) = recording_shard();
+    let busy = insert(&shard, 0, 0, 0).inner();
+    let front = insert(&shard, 1, 0, 0).inner();
+    let next = insert(&shard, 2, 0, 0).inner();
+    shard.served_segment_cache_bytes_max.set(0);
+    shard.partition_offer_builds.borrow_mut().insert(busy, 0);
+    assert!(!shard.admit_partition_transfer(front));
+    assert!(!shard.admit_partition_transfer(next));
+
+    shard.drop_transfers_for(busy);
+    assert!(
+        !shard.admit_partition_transfer(next),
+        "the front group has priority"
+    );
+    shard.drop_transfers_for(front);
+    assert!(shard.admit_partition_transfer(next));
+}
+
+#[compio::test]
 async fn given_a_full_transfer_admission_when_another_group_requests_should_not_pin_its_repair_tail()
  {
     const NONCE: u128 = 1;
@@ -109,7 +214,7 @@ async fn given_a_full_transfer_admission_when_another_group_requests_should_not_
         .insert(busy.inner(), 0);
     let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
     assert!(partition.serves_state_transfer());
-    assert!(!partition.touch_transfer_tail(1, NONCE, 0));
+    assert!(!partition.touch_transfer_tail(TransferPeer::Member(1), NONCE, 0));
     let request =
         Message::<RequestStateTransferHeader>::new(size_of::<RequestStateTransferHeader>())
             .transmute_header(|_, header: &mut RequestStateTransferHeader| {
@@ -124,11 +229,11 @@ async fn given_a_full_transfer_admission_when_another_group_requests_should_not_
             });
 
     shard
-        .serve_partition_transfer_request(*request.header(), None)
+        .serve_partition_transfer_request(*request.header(), TransferPeer::Member(1), None)
         .await;
 
     assert!(
-        !partition.touch_transfer_tail(1, NONCE, 0),
+        !partition.touch_transfer_tail(TransferPeer::Member(1), NONCE, 0),
         "a refused transfer must not retain a live repair-tail lease"
     );
     assert_eq!(

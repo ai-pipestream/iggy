@@ -23,7 +23,7 @@
 //! cap allows.
 
 use bytemuck::Pod;
-use consensus::{Pipeline, PipelineEntry, VsrAction, VsrConsensus};
+use consensus::{Consensus, Pipeline, PipelineEntry, VsrAction, VsrConsensus};
 use iggy_binary_protocol::{
     COMMIT_BATCH_FRAME_MAX, Command, CommitEntry, CommitHeader, CommitReplyEntry,
     CommitReplyHeader, ConsensusHeader, HEADER_SIZE, batch_entries, batch_frame_size,
@@ -36,20 +36,20 @@ use std::collections::BTreeMap;
 /// A `Commit` entry and the member index of its target in the group,
 /// `u8::MAX` for a learner.
 #[derive(Debug, Clone, Copy)]
-pub struct QueuedCommit {
+pub(crate) struct QueuedCommit {
     pub entry: CommitEntry,
     pub member: u8,
 }
 
 /// Entries that wait for the next batch, one queue per peer node.
 #[derive(Debug)]
-pub struct PeerOutbox<T> {
+pub(crate) struct PeerOutbox<T> {
     queued: RefCell<Option<QueuedBatches<T>>>,
 }
 
 /// The queues of one flush, and the cluster and the node that send them.
 #[derive(Debug)]
-pub struct QueuedBatches<T> {
+pub(crate) struct QueuedBatches<T> {
     pub cluster: u128,
     pub sender: u8,
     pub peers: BTreeMap<u8, Vec<T>>,
@@ -66,7 +66,7 @@ impl<T> Default for PeerOutbox<T> {
 impl<T> PeerOutbox<T> {
     /// Queue `item` for node `peer`. All entries of one shard come from the
     /// same cluster and the same node.
-    pub fn push(&self, cluster: u128, sender: u8, peer: u8, item: T) {
+    pub(crate) fn push(&self, cluster: u128, sender: u8, peer: u8, item: T) {
         self.queued
             .borrow_mut()
             .get_or_insert_with(|| QueuedBatches {
@@ -81,22 +81,23 @@ impl<T> PeerOutbox<T> {
     }
 
     /// Take every queue and leave the outbox empty.
-    pub fn take(&self) -> Option<QueuedBatches<T>> {
+    pub(crate) fn take(&self) -> Option<QueuedBatches<T>> {
         self.queued.borrow_mut().take()
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.queued.borrow().is_none()
     }
 }
 
-pub type CommitOutbox = PeerOutbox<QueuedCommit>;
-pub type ReplyOutbox = PeerOutbox<CommitReplyEntry>;
+pub(crate) type CommitOutbox = PeerOutbox<QueuedCommit>;
+pub(crate) type ReplyOutbox = PeerOutbox<CommitReplyEntry>;
 
 /// Move every `SendCommit` of `actions` into `outbox`. A heartbeat goes to
 /// every other member of the group.
-pub fn queue_commits<B, P>(
+pub(crate) fn queue_commits<B, P>(
     outbox: &CommitOutbox,
     consensus: &VsrConsensus<B, P>,
     actions: &mut Vec<VsrAction>,
@@ -124,6 +125,7 @@ pub fn queue_commits<B, P>(
             timestamp_monotonic,
             heartbeat_state,
             consensus.replica(),
+            consensus.configuration_epoch(),
         );
         let members = consensus.replica_count();
         for member in (0..members).filter(|member| target.is_none_or(|target| target == *member)) {
@@ -158,38 +160,79 @@ pub fn queue_commits<B, P>(
     });
 }
 
-/// Queue the reply that `consensus` owes for the accepted `commit`.
-pub fn queue_commit_reply<B, P>(
+/// Queue for each learner of `consensus` the `Commit` they are owed. A
+/// learner holds no member index, so its send records no member reachability.
+pub(crate) fn queue_learner_commit<B, P>(outbox: &CommitOutbox, consensus: &VsrConsensus<B, P>)
+where
+    B: MessageBus,
+    P: Pipeline<Entry = PipelineEntry>,
+{
+    let Some(entry) = consensus.take_learner_commit() else {
+        return;
+    };
+    for learner in consensus.learners().learners() {
+        outbox.push(
+            consensus.cluster(),
+            consensus.node_id(),
+            learner.node,
+            QueuedCommit {
+                entry,
+                member: u8::MAX,
+            },
+        );
+    }
+}
+
+/// Queue the reply if the backup still belongs to the view that accepted the heartbeat.
+pub(crate) fn queue_commit_reply<B, P>(
     outbox: &ReplyOutbox,
     consensus: &VsrConsensus<B, P>,
-    commit: &CommitEntry,
-    leaving: bool,
+    action: &VsrAction,
+    flags: u8,
 ) where
     B: MessageBus,
     P: Pipeline<Entry = PipelineEntry>,
 {
-    if consensus.is_learner() {
-        return;
-    }
-    let Some(peer) = consensus.members().node(commit.replica) else {
+    let VsrAction::SendCommitReply {
+        view,
+        group,
+        timestamp_monotonic,
+        target,
+        configuration_epoch,
+        partition_incarnation,
+    } = *action
+    else {
         return;
     };
-    let mut reply = commit_reply_entry(
-        consensus,
-        commit.group,
-        commit.view,
-        commit.timestamp_monotonic,
-    );
-    if leaving {
-        reply.flags |= CommitReplyEntry::LEAVING;
+    if consensus.is_learner()
+        || !consensus.is_normal()
+        || consensus.is_primary()
+        || group != consensus.group()
+        || view != consensus.view()
+        || configuration_epoch != consensus.configuration_epoch()
+        || partition_incarnation != consensus.partition_incarnation()
+    {
+        return;
     }
+    debug_assert!(
+        !consensus.needs_superblock_persist(),
+        "durable-before-send violated: queueing CommitReply for namespace {} \
+         while the superblock is behind the in-memory view {}",
+        consensus.group(),
+        consensus.view(),
+    );
+    let Some(peer) = consensus.members().node(target) else {
+        return;
+    };
+    let mut reply = commit_reply_entry(consensus, group, view, timestamp_monotonic);
+    reply.flags |= flags;
     outbox.push(consensus.cluster(), consensus.node_id(), peer, reply);
 }
 
 /// The reply `consensus` sends for a commit of `group` in `view`, flagged
 /// with the fences a primary needs to count its acknowledgers.
 #[must_use]
-pub const fn commit_reply_entry<B, P>(
+pub(crate) fn commit_reply_entry<B, P>(
     consensus: &VsrConsensus<B, P>,
     group: u64,
     view: u32,
@@ -205,6 +248,7 @@ where
         view,
         timestamp_monotonic,
         consensus.replica(),
+        consensus.configuration_epoch(),
     );
     if consensus.is_storage_recovering() {
         reply.flags |= CommitReplyEntry::STORAGE_RECOVERING;
@@ -219,7 +263,7 @@ where
 /// `bus_max_message_size` bytes. Never zero, so a queue split always moves
 /// forward; config validation makes the cap hold at least one entry.
 #[must_use]
-pub fn entries_per_frame<E>(bus_max_message_size: usize) -> usize {
+pub(crate) fn entries_per_frame<E>(bus_max_message_size: usize) -> usize {
     let body_max = bus_max_message_size
         .min(COMMIT_BATCH_FRAME_MAX)
         .saturating_sub(HEADER_SIZE);
@@ -324,6 +368,10 @@ fn body_checksum(body: &[u8]) -> u128 {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names for each step"
+)]
 mod tests {
     use super::*;
     use consensus::LocalPipeline;
@@ -332,7 +380,7 @@ mod tests {
     use server_common::MessageBag;
 
     fn entry(group: u64) -> CommitEntry {
-        CommitEntry::new(group, 1, 2, 3, 4, HeartbeatState::Busy, 1)
+        CommitEntry::new(group, 1, 2, 3, 4, HeartbeatState::Busy, 1, 0)
     }
 
     #[test]
@@ -355,11 +403,22 @@ mod tests {
         for (recovering, leaving) in [(false, false), (true, false), (false, true), (true, true)] {
             let consensus =
                 VsrConsensus::new(1, 1, 3, 7, IggyMessageBus::new(0), LocalPipeline::new());
+            consensus.init();
             if recovering {
                 consensus.begin_storage_recovery();
             }
             let outbox = ReplyOutbox::default();
-            queue_commit_reply(&outbox, &consensus, &entry(7), leaving);
+            let flags = if leaving {
+                CommitReplyEntry::LEAVING
+            } else {
+                0
+            };
+            let heartbeat = CommitEntry::new(7, 0, 0, 0, 4, HeartbeatState::Busy, 0, 0);
+            let reply = consensus
+                .handle_commit(&heartbeat)
+                .reply(&heartbeat)
+                .unwrap();
+            queue_commit_reply(&outbox, &consensus, &reply, flags);
 
             let queued = outbox.take().expect("the reply is queued");
             let replies: Vec<_> = queued.peers.into_values().flatten().collect();
@@ -367,6 +426,22 @@ mod tests {
             assert_eq!(replies[0].storage_recovering(), recovering);
             assert_eq!(replies[0].flags & CommitReplyEntry::LEAVING != 0, leaving);
         }
+    }
+
+    #[test]
+    fn given_a_deferred_heartbeat_when_the_partition_is_replaced_should_drop_its_reply() {
+        let consensus = VsrConsensus::new(1, 1, 3, 7, IggyMessageBus::new(0), LocalPipeline::new());
+        consensus.init();
+        consensus.set_partition_incarnation(1);
+        let heartbeat = CommitEntry::new(7, 1, 0, 0, 4, HeartbeatState::Busy, 0, 0);
+        let reply = consensus
+            .handle_commit(&heartbeat)
+            .reply(&heartbeat)
+            .unwrap();
+        consensus.set_partition_incarnation(2);
+        let outbox = ReplyOutbox::default();
+        queue_commit_reply(&outbox, &consensus, &reply, 0);
+        assert!(outbox.is_empty());
     }
 
     #[test]

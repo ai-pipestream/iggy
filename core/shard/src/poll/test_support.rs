@@ -15,9 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    clippy::shadow_unrelated,
+    reason = "test code reuses names for each step"
+)]
+
 use std::sync::Arc;
 
-use consensus::{LocalPipeline, Sequencer, VsrConsensus, oneshot_channel};
+use consensus::{LocalPipeline, PlaneKind, Sequencer, VsrConsensus, oneshot_channel};
 use futures::FutureExt;
 use iggy_binary_protocol::requests::consumer_offsets::StoreConsumerOffsetRequest;
 use iggy_binary_protocol::requests::partitions::{
@@ -46,6 +51,7 @@ pub(super) fn partitions_config() -> PartitionsConfig {
     PartitionsConfig {
         messages_required_to_save: 100,
         size_of_messages_required_to_save: segment_size,
+        disk_io: server_common::disk_io::DiskIo::Buffered,
         validate_checksum: true,
         segment_size,
         preallocate_segments: false,
@@ -57,7 +63,6 @@ const SEGMENT_FLOOR: u64 = 1024 * 1024;
 
 /// Commit one batch starting at offset zero and keep it resident. Each call
 /// creates an independent partition history, even for the same namespace.
-#[allow(clippy::future_not_send)]
 pub(super) async fn partition_with_messages<B: MessageBus + Clone>(
     bus: &B,
     namespace: IggyNamespace,
@@ -66,7 +71,6 @@ pub(super) async fn partition_with_messages<B: MessageBus + Clone>(
     partition_with_messages_at_revision(bus, namespace, payloads, 1).await
 }
 
-#[allow(clippy::future_not_send)]
 pub(super) async fn partition_with_messages_at_revision<B: MessageBus + Clone>(
     bus: &B,
     namespace: IggyNamespace,
@@ -95,6 +99,7 @@ pub(super) async fn partition_with_messages_at_revision<B: MessageBus + Clone>(
         LocalPipeline::new(),
     );
     consensus.init();
+    grant_quorum_lease(&consensus);
     let mut partition = Box::new(IggyPartition::with_in_memory_storage(
         Arc::new(PartitionStats::default()),
         consensus,
@@ -112,6 +117,11 @@ pub(super) async fn partition_with_messages_at_revision<B: MessageBus + Clone>(
     assert_eq!(partition.offsets().commit_offset, payloads.len() as u64 - 1);
 
     (*partition, config)
+}
+
+/// Grant a fresh heartbeat quorum lease to a multi-voter primary fixture.
+pub(super) fn grant_quorum_lease<B: MessageBus>(consensus: &VsrConsensus<B>) {
+    crate::test_support::grant_quorum_lease(consensus, PlaneKind::Partitions);
 }
 
 /// Replica 0 of three as the primary of a view whose superblock write has
@@ -147,7 +157,6 @@ pub(super) fn primary_with_pending_view_write<B: MessageBus>(
 /// Append `payloads` as one batch from the fixture client and commit it.
 /// `request` numbers the batch among the client's requests, and
 /// `metadata_watermark` must reach the partition's metadata fences.
-#[allow(clippy::future_not_send)]
 pub(super) async fn commit_messages<B: MessageBus + Clone>(
     partition: &mut IggyPartition<B>,
     config: &PartitionsConfig,
@@ -205,7 +214,6 @@ const STORING_CLIENT: u128 = 2;
 /// Stores `offset` for `consumer` as a client store does, through the commit
 /// of the partition with `ack`. `request` numbers the store among the
 /// storing client's requests.
-#[allow(clippy::future_not_send)]
 pub(super) async fn store_consumer_offset<B: MessageBus + Clone>(
     partition: &mut IggyPartition<B>,
     config: &PartitionsConfig,
@@ -276,7 +284,6 @@ pub(super) async fn store_consumer_offset<B: MessageBus + Clone>(
     assert_eq!(partition.get_consumer_offset(consumer), Some(offset));
 }
 
-#[allow(clippy::future_not_send)]
 pub(super) async fn install_group_owner<B: MessageBus + Clone>(
     partition: &mut IggyPartition<B>,
     config: &PartitionsConfig,
@@ -299,7 +306,6 @@ pub(super) async fn install_group_owner<B: MessageBus + Clone>(
 }
 
 /// Commit the delete fence that closes the partition's current incarnation.
-#[allow(clippy::future_not_send)]
 pub(super) async fn delete_history<B: MessageBus + Clone>(
     partition: &mut IggyPartition<B>,
     config: &PartitionsConfig,
@@ -325,7 +331,6 @@ pub(super) async fn delete_history<B: MessageBus + Clone>(
     op
 }
 
-#[allow(clippy::future_not_send)]
 async fn commit_lifecycle_fence<B: MessageBus + Clone>(
     partition: &mut IggyPartition<B>,
     config: &PartitionsConfig,

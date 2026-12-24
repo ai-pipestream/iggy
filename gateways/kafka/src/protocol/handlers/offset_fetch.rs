@@ -20,7 +20,7 @@
 //! Reads committed offsets from Iggy (`docs/OFFSET_STORAGE.md`). A failure goes at group level
 //! from v2: the Java consumer treats most partition errors as fatal, even retriable ones.
 //!
-//! With the coordinator log, only the coordinator of a group answers for it. The log answers each
+//! Only the coordinator of a group answers for it. With the coordinator log, the log answers each
 //! partition it holds an offset or a deletion for, with the commit metadata. Iggy answers the
 //! others, which hold offsets from before the log.
 //!
@@ -56,7 +56,7 @@ use crate::protocol::handlers::{
     decode_guarded, encode_message, offset_deadline, offset_refusal_cause, respond_or_close,
 };
 
-pub const RANGE: ApiVersionRange = ApiVersionRange {
+pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
     api_key: API_KEY_OFFSET_FETCH,
     min_version: 1,
     max_version: 9,
@@ -188,6 +188,7 @@ impl PartitionAnswer {
     }
 }
 
+/// Answers one `OffsetFetch` request: the committed offsets of each named group, read from Iggy.
 pub async fn handle(
     state: &GatewayState,
     connection: &ConnectionState,
@@ -210,10 +211,16 @@ pub async fn handle(
         }
     };
 
+    let arrived = Instant::now();
     let queries = GroupQuery::all(api_version, &request);
     let calls = OffsetCalls::new(offset_deadline(state, connection).await);
     // The groups read at once, so a slow group cannot spend the time of the others.
-    let answers = join_all(queries.iter().map(|query| answer(state, query, &calls))).await;
+    let answers = join_all(
+        queries
+            .iter()
+            .map(|query| answer(state, query, &calls, arrived)),
+    )
+    .await;
     respond_or_close(
         encode_response(api_version, &queries, answers),
         "OffsetFetch",
@@ -222,9 +229,17 @@ pub async fn handle(
 
 /// One failed read fails the whole group, so a client never reads a lost answer as "nothing
 /// committed" and resets its position.
-async fn answer(state: &GatewayState, query: &GroupQuery, calls: &OffsetCalls) -> GroupAnswer {
+async fn answer(
+    state: &GatewayState,
+    query: &GroupQuery,
+    calls: &OffsetCalls,
+    arrived: Instant,
+) -> GroupAnswer {
     if !is_valid_group_id(&query.group_id) {
         return GroupAnswer::error(ERROR_INVALID_GROUP_ID);
+    }
+    if let Err(code) = state.groups.serves(&query.group_id) {
+        return GroupAnswer::error(code);
     }
     let Some(bridge) = state.bridge.as_deref() else {
         return GroupAnswer::error(ERROR_COORDINATOR_LOAD_IN_PROGRESS);
@@ -238,7 +253,12 @@ async fn answer(state: &GatewayState, query: &GroupQuery, calls: &OffsetCalls) -
                     .collect()
             });
             match coordination
-                .offsets(&query.group_id, requested.as_deref())
+                .offsets(
+                    &query.group_id,
+                    requested.as_deref(),
+                    arrived,
+                    calls.deadline(),
+                )
                 .await
             {
                 Ok(logged) => logged,
@@ -343,19 +363,19 @@ fn unlogged(
         .collect()
 }
 
-/// The answer to `topics`, in request order: the next of `read` for each partition that Iggy
+/// The answer to `topics`, in request order: the next of `iggy_reads` for each partition that Iggy
 /// answers, which reads [`unlogged`] in that order, else the log's.
 fn merged(
     topics: &[(TopicName, Vec<i32>)],
     logged: &GroupOffsets,
     geo: &HashSet<String>,
-    read: Vec<TopicAnswer>,
+    iggy_reads: Vec<TopicAnswer>,
 ) -> Vec<TopicAnswer> {
     topics
         .iter()
-        .zip(read)
-        .map(|((name, indexes), read)| {
-            let mut from_iggy = read.partitions.into_iter();
+        .zip(iggy_reads)
+        .map(|((name, indexes), topic_read)| {
+            let mut from_iggy = topic_read.partitions.into_iter();
             let mut key = (name.0.to_string(), 0);
             let partitions = indexes
                 .iter()
@@ -502,7 +522,7 @@ fn overlay(topics: &mut Vec<TopicAnswer>, logged: &GroupOffsets, geo: &HashSet<S
                 partitions: Vec::new(),
             });
             held.push(HashSet::new());
-            positions.insert(name.clone(), topics.len() - 1);
+            let _: Option<usize> = positions.insert(name.clone(), topics.len() - 1);
             topics.len() - 1
         };
         if held[at].insert(*index) {
@@ -669,8 +689,8 @@ fn encode_response(
         .flat_map(|answer| &answer.topics)
         .map(|topic| topic.name.0.len() + topic.partitions.len() * PER_PARTITION_BYTES)
         .sum();
-    let groups: usize = queries.iter().map(|query| query.group_id.len() + 8).sum();
-    let capacity = 16 + groups + partitions;
+    let group_bytes: usize = queries.iter().map(|query| query.group_id.len() + 8).sum();
+    let capacity = 16 + group_bytes + partitions;
 
     if version >= FIRST_BATCHED_VERSION {
         let groups = queries

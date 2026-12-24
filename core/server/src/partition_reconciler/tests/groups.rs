@@ -117,9 +117,9 @@ async fn install_deleted_group_owner(
     );
 }
 
-/// Admit `request` on a single-replica partition and drive the commit until it
+/// Admit `request` on a partition primary and drive the commit until it
 /// applies or fences the partition. Returns the request's partition op.
-async fn commit_partition_submit(
+pub(super) async fn commit_partition_submit(
     shard: &Rc<TestShard>,
     namespace: IggyNamespace,
     request: Message<RoutedRequestHeader>,
@@ -141,6 +141,37 @@ async fn commit_partition_submit(
     .await
     .unwrap();
     op
+}
+
+/// Let both other voters move replica 0 of a three-copy partition out of view
+/// 0, into the next view that replica 0 leads. No vote of a log arrives, so
+/// the view change stays open.
+pub(super) fn change_view(shard: &TestShard, namespace: IggyNamespace) {
+    const NEXT_VIEW: u32 = 3;
+    shard
+        .plane
+        .partitions()
+        .with_partition(&namespace, |partition| {
+            for voter in [1, 2] {
+                let change =
+                    Message::<StartViewChangeHeader>::new(size_of::<StartViewChangeHeader>())
+                        .transmute_header(|_, header: &mut StartViewChangeHeader| {
+                            header.command = Command::StartViewChange;
+                            header.size =
+                                u32::try_from(size_of::<StartViewChangeHeader>()).unwrap();
+                            header.cluster = CLUSTER_ID;
+                            header.group = namespace.inner();
+                            header.replica = voter;
+                            header.view = NEXT_VIEW;
+                            header.seal();
+                        });
+                partition
+                    .consensus()
+                    .handle_start_view_change(PlaneKind::Partitions, change.header());
+            }
+            assert_eq!(partition.consensus().status(), Status::ViewChange);
+        })
+        .expect("the pass must build the partition");
 }
 
 /// One group cleanup pass that must submit exactly one owner retirement. The
@@ -741,8 +772,6 @@ async fn given_dead_group_offset_when_reconciling_should_defer_owner_retirement(
 #[compio::test]
 async fn given_view_change_when_the_group_sweep_runs_should_keep_the_mark() {
     const NODES: u8 = 3;
-    // Replica 0 leads every view that is a multiple of the replica count.
-    const NEXT_VIEW: u32 = 3;
     let tmp = TempDir::new().unwrap();
     let config = test_config(&tmp);
     let mux = TestMux::default();
@@ -764,29 +793,8 @@ async fn given_view_change_when_the_group_sweep_runs_should_keep_the_mark() {
         &[0, 1, 2],
     );
     reconcile_pass(&ctx).await;
+    change_view(&shard, namespace);
     let partitions = shard.plane.partitions();
-    partitions
-        .with_partition(&namespace, |partition| {
-            for voter in [1, 2] {
-                let change =
-                    Message::<StartViewChangeHeader>::new(size_of::<StartViewChangeHeader>())
-                        .transmute_header(|_, header: &mut StartViewChangeHeader| {
-                            header.command = Command::StartViewChange;
-                            header.size =
-                                u32::try_from(size_of::<StartViewChangeHeader>()).unwrap();
-                            header.cluster = CLUSTER_ID;
-                            header.group = namespace.inner();
-                            header.replica = voter;
-                            header.view = NEXT_VIEW;
-                            header.seal();
-                        });
-                partition
-                    .consensus()
-                    .handle_start_view_change(PlaneKind::Partitions, change.header());
-            }
-            assert_eq!(partition.consensus().status(), Status::ViewChange);
-        })
-        .expect("the pass must build the partition");
     let _ = partitions.take_consumer_group_offsets_dirty();
     partitions.mark_consumer_group_offsets_dirty(namespace);
 
@@ -878,8 +886,8 @@ async fn given_offset_of_retired_group_when_reconciling_should_delete_it() {
     install_deleted_group_owner(&shard, namespace, RETIRED_GROUP, REMOVAL_OP).await;
     let catalog = commit_owner_retirement(&ctx, &inbox, namespace).await;
     assert!(catalog.retires(u64::from(RETIRED_GROUP)), "{catalog:?}");
-    reconcile_once(&ctx).await;
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
+    Box::pin(reconcile_once(&ctx)).await;
     assert!(
         drain_partition_submits(&inbox).is_empty(),
         "the retired group must leave nothing to submit"
@@ -890,7 +898,7 @@ async fn given_offset_of_retired_group_when_reconciling_should_delete_it() {
     partitions.insert(namespace, recovered);
 
     // Nothing committed, so only the partition's own mark brings it back.
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     let mut submitted = drain_partition_submits(&inbox);
     assert_eq!(
         submitted
@@ -912,6 +920,10 @@ async fn given_offset_of_retired_group_when_reconciling_should_delete_it() {
 /// Metadata keeps the groups of a topic in a hash map, and a partition
 /// refuses a catalog whose live ids are out of order.
 #[compio::test]
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "a cleanup pass submits only offset deletes and owner retirements, and any other operation fails the test"
+)]
 async fn given_burst_group_deletes_when_reconciling_should_bound_actual_submissions() {
     let groups = u32::try_from(GROUP_OFFSET_DELETES_PER_PASS + 1).unwrap();
     let tmp = TempDir::new().unwrap();
@@ -947,7 +959,7 @@ async fn given_burst_group_deletes_when_reconciling_should_bound_actual_submissi
     let mut deletes = 0;
     let mut retirements = 0;
     for _ in 0..4 {
-        reconcile_once(&ctx).await;
+        Box::pin(reconcile_once(&ctx)).await;
         let submitted = drain_partition_submits(&inbox);
         let pass_deletes = submitted
             .iter()
@@ -1069,7 +1081,7 @@ async fn given_refused_catalog_submit_when_the_next_pass_runs_should_retry_it() 
         .is_ok()
     {}
 
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     assert!(
         drain_partition_submits(&inbox)
             .iter()
@@ -1077,7 +1089,7 @@ async fn given_refused_catalog_submit_when_the_next_pass_runs_should_retry_it() 
         "a full inbox refuses the catalog"
     );
 
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     assert_eq!(
         drain_partition_submits(&inbox)
             .iter()

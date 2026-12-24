@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use iggy_binary_protocol::requests::partitions::TransitionPartitionHistoryRequest;
 
 /// A kind directory whose presence boot cannot check may hold offsets, so
 /// the load fails instead of starting that kind empty.
@@ -80,7 +81,7 @@ async fn given_unwritable_offsets_dir_when_recovering_should_report_why_the_exte
     partition.set_partition_dir(config.get_partition_path(1, 1, 0));
 
     let error = crate::partition_storage::configure_consumer_offsets_with_storage(
-        &DiskStorage,
+        &DiskStorage::default(),
         &mut partition,
         &config,
         IggyNamespace::new(1, 1, 0),
@@ -115,7 +116,7 @@ async fn given_layout_without_external_groups_dir_when_checkpointing_after_boot_
     partition.set_partition_dir(config.get_partition_path(1, 1, 0));
     partition.runtime_options.durability = iggy_common::Durability::Persisted;
     crate::partition_storage::configure_consumer_offsets_with_storage(
-        &DiskStorage,
+        &DiskStorage::default(),
         &mut partition,
         &config,
         IggyNamespace::new(1, 1, 0),
@@ -445,6 +446,7 @@ async fn given_ack_scan_before_deferred_truncation_when_resynchronizing_should_r
         assert_eq!(discarded_op, installed_op + 1);
 
         partition.consensus.set_view(1);
+        partition.consensus.mark_superblock_durable(1, 0);
         let stale_ack = Message::<PrepareOkHeader>::new(size_of::<PrepareOkHeader>())
             .transmute_header(|_, header: &mut PrepareOkHeader| {
                 header.command = Command::PrepareOk;
@@ -500,6 +502,65 @@ async fn given_ack_scan_before_deferred_truncation_when_resynchronizing_should_r
             partition.consumer_group_owner(GROUP_ID),
             Some(successor.owner),
             "uncertain {uncertain}"
+        );
+    }
+}
+
+#[compio::test]
+async fn given_ack_scan_before_deferred_truncation_when_resynchronizing_should_release_discarded_history_transition()
+ {
+    let config = repair_config();
+    for uncertain in [false, true] {
+        let mut partition = test_partition();
+        let committed_op = install_test_owner(&mut partition, 7, 42).await;
+        let discarded = TransitionPartitionHistoryRequest {
+            incarnation: partition.created_revision(),
+            metadata_op: 10,
+        };
+        partition
+            .on_request(
+                partition_control_request(
+                    &partition,
+                    Operation::TransitionPartitionHistory,
+                    &discarded.to_bytes(),
+                    discarded.metadata_op,
+                ),
+                None,
+            )
+            .await;
+        let discarded_op = partition.consensus.sequencer().current_sequence();
+        assert_eq!(discarded_op, committed_op + 1);
+
+        partition.consensus.set_view(1);
+        let stale_ack = Message::<PrepareOkHeader>::new(size_of::<PrepareOkHeader>())
+            .transmute_header(|_, header: &mut PrepareOkHeader| {
+                header.command = Command::PrepareOk;
+                header.cluster = TEST_CLUSTER;
+                header.group = partition.consensus.group();
+                header.op = committed_op;
+                header.operation = Operation::InstallConsumerGroupOwner;
+                header.size = u32::try_from(size_of::<PrepareOkHeader>()).unwrap();
+            });
+        partition.on_ack(stale_ack, &config).await;
+        assert_eq!(partition.pending_history_transition.get(), Some(discarded));
+
+        partition.defer_view_truncation(discarded_op..=u64::MAX, Vec::new(), None);
+        assert!(matches!(
+            partition.resume_io(&config).await,
+            crate::PartitionIoStep::ViewApplied { .. }
+        ));
+        partition.consensus.sequencer().set_sequence(committed_op);
+        partition.consensus.with_pipeline_mut(LocalPipeline::clear);
+        if uncertain {
+            for capacity in &partition.consumer_offset_capacities {
+                capacity.mark_uncertain();
+            }
+        }
+        partition.commit_journal(&config).await;
+        assert_eq!(
+            partition.pending_history_transition.get(),
+            None,
+            "uncertain {uncertain}: the latch still names the dropped history transition"
         );
     }
 }
@@ -1328,6 +1389,12 @@ async fn shutdown_ignores_commit_heartbeats_beyond_the_local_journal() {
 
 #[compio::test]
 async fn shutdown_with_missing_materialization_drains_wal_without_collapsing_reservation() {
+    for retired in [false, true] {
+        Box::pin(shutdown_missing_copy(retired)).await;
+    }
+}
+
+async fn shutdown_missing_copy(retired: bool) {
     let directory = tempfile::tempdir().unwrap();
     let mut partition = partition_at_view(1, 1);
     let store = Rc::new(RecordingSuperblock::default());
@@ -1344,9 +1411,19 @@ async fn shutdown_with_missing_materialization_drains_wal_without_collapsing_res
         Rc::new(|_, _| {}),
         crate::largest_legal_job_charge().unwrap(),
     );
+    if retired {
+        assert!(partition.io_active.begin_local_work());
+        partition.teardown_handle().retire();
+    }
     partition.begin_shutdown_io();
     settle_partition_io(&mut partition, &repair_config()).await;
     assert!(!partition.shutdown_io_complete());
+    if retired {
+        assert!(partition.maintenance.shutdown_drain.is_none());
+        partition.io_active.settle_local_work();
+        settle_partition_io(&mut partition, &repair_config()).await;
+        assert!(!partition.shutdown_io_complete());
+    }
     Rc::clone(&persistence).run().await;
     settle_partition_io(&mut partition, &repair_config()).await;
     assert!(partition.shutdown_io_complete());
@@ -1382,4 +1459,19 @@ async fn shutdown_fences_a_failed_flush_already_requested_by_transfer() {
     assert!(partition.fatal().is_some());
     settle_partition_io(&mut partition, &config).await;
     assert!(partition.shutdown_io_complete());
+}
+
+#[test]
+fn given_a_draining_partition_when_auto_commit_completes_should_leave_the_offset_and_log_unchanged()
+{
+    let (mut partition, _) = recording_partition_at(0, 3);
+    partition.begin_handover_drain(std::time::Instant::now() + std::time::Duration::from_secs(10));
+    let consumer = PollingConsumer::Consumer(7, 0);
+    let read = poll_read_result(&partition, consumer, true, Some(9));
+    assert_eq!(
+        partition.complete_poll(read).unwrap_err(),
+        IggyError::TransientNotAccepted
+    );
+    assert_eq!(partition.get_consumer_offset(consumer), None);
+    assert_eq!(partition.consensus.pipeline_len(), 0);
 }

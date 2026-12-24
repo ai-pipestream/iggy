@@ -337,6 +337,41 @@ async fn given_a_landed_read_when_the_pump_has_not_taken_it_should_start_no_othe
     );
 }
 
+#[compio::test]
+async fn given_a_detached_repair_read_when_the_requester_index_changes_owner_should_send_no_reply()
+{
+    const INCOMING: u8 = 3;
+    const HEAD: u64 = 4;
+    let donor = Box::pin(SegmentDonor::new(HEAD)).await;
+    connect_replica_on(&donor.owner.bus, INCOMING, 1);
+    let partitions = donor.owner.plane.partitions();
+    let partition = partitions.get_by_ns(&donor.namespace).unwrap();
+    partition.consensus().restore_commit_state(HEAD, HEAD);
+    donor.sent.borrow_mut().clear();
+    donor
+        .owner
+        .on_request_prepares(&repair_request(donor.namespace, 1, donor.prepares.len()))
+        .await;
+    assert!(!donor.owner.served_reads.is_empty());
+
+    let target = GroupConfiguration::new(
+        1.into(),
+        ReplicaSet::new(&[0, INCOMING, REPAIR_BACKUP]).unwrap(),
+        &[1, 2, 3].map(StorageIncarnation::from),
+    )
+    .unwrap();
+    partition
+        .consensus()
+        .enter_configuration_in_place(target, REPAIR_VIEW)
+        .unwrap();
+    donor.owner.drop_transfers_for(donor.namespace.inner());
+    donor.owner.settle_served_reads().await;
+    assert!(
+        donor.sent.borrow().is_empty(),
+        "the incoming voter inherited a repair reply"
+    );
+}
+
 /// A replay to a backup reads no released body that the replication
 /// window refuses. A window with room for op 1 reads op 1 only, and a full
 /// window reads nothing. The body of op 2 is corrupt, so a read of it
@@ -654,7 +689,6 @@ async fn given_rings_past_the_shard_budget_when_the_shard_ticks_should_release_b
 /// Asks `owner` for ops `from_op..` of `prepares` as the primary of
 /// [`REPAIR_VIEW`], serves the reads that land, and returns what
 /// [`sent_answers`] finds.
-#[allow(clippy::future_not_send)]
 async fn repair_answers(
     owner: &IoTestShard,
     sent: &RefCell<Vec<Message<GenericHeader>>>,
@@ -734,6 +768,11 @@ async fn given_large_resident_repairs_when_serving_should_bound_bytes_and_allow_
 /// such bodies pulls the next window at once, so the walk reaches the hole
 /// and proves the log without a state transfer.
 #[compio::test]
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "the catch-all arm handles every answer other than `RepairPrepare` as a range \
+              reply, and asserts that no `RangeEvicted` comes"
+)]
 async fn given_released_bodies_past_the_disk_budget_when_a_backup_walks_down_should_reach_the_hole()
 {
     const HEAD: u64 = 40;
@@ -903,7 +942,6 @@ struct SegmentDonor {
 }
 
 impl SegmentDonor {
-    #[allow(clippy::future_not_send)]
     async fn new(head: u64) -> Self {
         let bus = Rc::new(IggyMessageBus::new(0));
         let sent = capture_sent_frames(&bus);
@@ -930,7 +968,6 @@ impl SegmentDonor {
     }
 
     /// See [`repair_answers`].
-    #[allow(clippy::future_not_send)]
     async fn answers(&self, from_op: u64) -> Vec<(Command, u64)> {
         repair_answers(
             &self.owner,
@@ -945,7 +982,6 @@ impl SegmentDonor {
 
 /// A backup of [`REPAIR_VIEW`] that journaled `prepares` over segment
 /// files in `directory`, with the path of its log file.
-#[allow(clippy::future_not_send)]
 async fn journaling_backup(
     bus: &Rc<IggyMessageBus>,
     namespace: IggyNamespace,
@@ -1021,7 +1057,6 @@ fn release_bodies(
 /// Adds a segment that starts at `start_offset` behind the ones of
 /// `partition`, backed by a fresh log file in `directory`, and returns the
 /// path of that file.
-#[allow(clippy::future_not_send)]
 async fn attach_next_segment_file(
     partition: &mut IggyPartition<Rc<IggyMessageBus>, HeldSuperblock>,
     directory: &Path,

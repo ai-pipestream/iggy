@@ -15,6 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for each step"
+)]
+
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::future::Future;
@@ -79,8 +85,9 @@ use server_common::send_messages::{
 use server_common::sharding::{IggyNamespace, PartitionLocation, ShardId};
 
 use super::test_support::{
-    PollTestMetadata, delete_history, install_group_owner, partition_with_messages,
-    partition_with_messages_at_revision, partitions_config, primary_with_pending_view_write,
+    PollTestMetadata, delete_history, grant_quorum_lease, install_group_owner,
+    partition_with_messages, partition_with_messages_at_revision, partitions_config,
+    primary_with_pending_view_write,
 };
 use crate::commit_batch::encode_commit_batch;
 use crate::metrics::ShardMetrics;
@@ -159,6 +166,7 @@ fn primary_commit_at(
         0,
         HeartbeatState::Busy,
         replica,
+        0,
     );
     encode_commit_batch(1, replica, &[entry]).unwrap()
 }

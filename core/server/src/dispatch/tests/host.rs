@@ -16,6 +16,11 @@
 // under the License.
 
 use super::*;
+use consensus::BootstrapPhase;
+use iggy_common::StorageIncarnation;
+use metadata::stm::cluster::{MetadataTransitionRecord, StoredConfiguration};
+use metadata::stm::stream::StreamsInner;
+use metadata::stm::user::Users;
 
 /// A test shard wired to its own lanes (the held sender feeds them),
 /// for the reply-lane pump tests below.
@@ -30,6 +35,7 @@ fn reply_lane_test_shard(name: &str) -> (SpyBus, shard::TaggedSender, Rc<TestSha
         PartitionsConfig {
             messages_required_to_save: 1,
             size_of_messages_required_to_save: iggy_common::IggyByteSize::from(1024_u64),
+            disk_io: server_common::disk_io::DiskIo::Buffered,
             validate_checksum: true,
             segment_size: iggy_common::IggyByteSize::from(1_048_576_u64),
             preallocate_segments: false,
@@ -240,7 +246,8 @@ async fn pre_auth_cluster_metadata_denied_on_every_roster() {
         ClusterNodeConfig {
             rack: None,
             name: name.to_owned(),
-            ip: "127.0.0.1".to_owned(),
+            ip: Some("127.0.0.1".to_owned()),
+            hostname: None,
             advertised_address: None,
             advertised_addresses: Vec::new(),
             replica_id: 0,
@@ -256,6 +263,7 @@ async fn pre_auth_cluster_metadata_denied_on_every_roster() {
     let multi_node = Rc::new(ClusterRoster {
         enabled: true,
         name: "test-cluster".to_owned(),
+        geo_origin: String::new(),
         nodes: ["node-0", "node-1"]
             .map(|name| {
                 configs::cluster::ResolvedClusterNode::try_from(roster_node(name))
@@ -265,8 +273,8 @@ async fn pre_auth_cluster_metadata_denied_on_every_roster() {
         self_advertised: "127.0.0.1".to_owned(),
         configured_ports: TransportPorts::default(),
         bound_ports: Arc::default(),
-        metadata_view: Arc::new(std::sync::atomic::AtomicU64::new(
-            crate::cluster_meta::METADATA_VIEW_UNKNOWN,
+        metadata_primary: Arc::new(std::sync::atomic::AtomicU8::new(
+            crate::cluster_meta::METADATA_PRIMARY_UNKNOWN,
         )),
     });
     // Default roster is disabled / single node; the installed one is a
@@ -277,9 +285,11 @@ async fn pre_auth_cluster_metadata_denied_on_every_roster() {
         }
         handle_client_request(
             &shard,
-            &sessions,
-            &server_config,
-            &ClientRequestQueues::default(),
+            ClientDispatch {
+                sessions: &sessions,
+                server_config: &server_config,
+                queues: &ClientRequestQueues::default(),
+            },
             &Rc::new(ClientDrain::new(&server_config)),
             ClientOrigin::capture(&shard.bus, TRANSPORT),
             metadata_read(),
@@ -315,25 +325,35 @@ async fn pre_auth_cluster_metadata_denied_on_every_roster() {
 /// The classifier is the funnel's probe chain as data: every row pins
 /// one routing decision, and the labeled rows pin the probe ORDERINGS
 /// the funnel relies on.
-#[allow(clippy::too_many_lines)]
 #[test]
 fn classify_pins_probe_order() {
-    fn routed(operation: Operation, session: u64, request: u64) -> RoutedRequestHeader {
-        RoutedRequestHeader {
-            command: Command::Request,
-            operation,
-            client: 7,
-            session,
-            request,
-            ..Default::default()
-        }
+    let cases = non_replicated_classify_cases()
+        .into_iter()
+        .chain(replicated_classify_cases());
+    for (label, header, bound, expected) in cases {
+        assert_eq!(classify(&header, bound), expected, "{label}");
     }
-    fn nr(nr_code: u32) -> RoutedRequestHeader {
-        let mut header = routed(Operation::NonReplicated, 0, 0);
-        header.reserved[..4].copy_from_slice(&nr_code.to_le_bytes());
-        header
+}
+
+fn routed(operation: Operation, session: u64, request: u64) -> RoutedRequestHeader {
+    RoutedRequestHeader {
+        command: Command::Request,
+        operation,
+        client: 7,
+        session,
+        request,
+        ..Default::default()
     }
-    let table = [
+}
+
+fn nr(nr_code: u32) -> RoutedRequestHeader {
+    let mut header = routed(Operation::NonReplicated, 0, 0);
+    header.reserved[..4].copy_from_slice(&nr_code.to_le_bytes());
+    header
+}
+
+fn non_replicated_classify_cases() -> [(&'static str, RoutedRequestHeader, bool, RequestClass); 9] {
+    [
         (
             "legacy login beats the session gate (unbound)",
             nr(LOGIN_USER_CODE),
@@ -388,6 +408,11 @@ fn classify_pins_probe_order() {
             true,
             RequestClass::NonReplicatedRead,
         ),
+    ]
+}
+
+fn replicated_classify_cases() -> [(&'static str, RoutedRequestHeader, bool, RequestClass); 12] {
+    [
         (
             "the register handshake",
             routed(Operation::Register, 0, 0),
@@ -460,10 +485,7 @@ fn classify_pins_probe_order() {
             true,
             RequestClass::ReplicatedMetadata,
         ),
-    ];
-    for (label, header, bound, expected) in table {
-        assert_eq!(classify(&header, bound), expected, "{label}");
-    }
+    ]
 }
 
 /// A legacy login code must get the typed `MalformedLogin` eviction
@@ -481,9 +503,11 @@ async fn legacy_login_codes_evicted_before_session_gate() {
     for code in [LOGIN_USER_CODE, LOGIN_WITH_PERSONAL_ACCESS_TOKEN_CODE] {
         handle_client_request(
             &shard,
-            &sessions,
-            &server_config,
-            &ClientRequestQueues::default(),
+            ClientDispatch {
+                sessions: &sessions,
+                server_config: &server_config,
+                queues: &ClientRequestQueues::default(),
+            },
             &Rc::new(ClientDrain::new(&server_config)),
             ClientOrigin::capture(&shard.bus, TRANSPORT),
             non_replicated_request(TRANSPORT, code),
@@ -523,9 +547,11 @@ async fn unbound_replicated_request_gets_no_session_eviction() {
 
     handle_client_request(
         &shard,
-        &sessions,
-        &server_config,
-        &ClientRequestQueues::default(),
+        ClientDispatch {
+            sessions: &sessions,
+            server_config: &server_config,
+            queues: &ClientRequestQueues::default(),
+        },
         &Rc::new(ClientDrain::new(&server_config)),
         ClientOrigin::capture(&shard.bus, TRANSPORT),
         wire_request(Operation::CreateStream, TRANSPORT, 1, 1, &[]).into_generic(),
@@ -560,9 +586,11 @@ async fn pre_auth_ping_allowed() {
 
     handle_client_request(
         &shard,
-        &sessions,
-        &server_config,
-        &ClientRequestQueues::default(),
+        ClientDispatch {
+            sessions: &sessions,
+            server_config: &server_config,
+            queues: &ClientRequestQueues::default(),
+        },
         &Rc::new(ClientDrain::new(&server_config)),
         ClientOrigin::capture(&shard.bus, TRANSPORT),
         non_replicated_request(TRANSPORT, PING_CODE),
@@ -639,4 +667,62 @@ async fn server_host_drains_after_the_shard_handle_is_set() {
         assert_eq!(frame_command(frame), Command::Reply as u8);
         assert_eq!(reply_status(frame), 0, "a served ping succeeds");
     }
+}
+
+/// A shard whose cluster roster records this node, replica 0, as removed from
+/// the metadata voters by a committed cut.
+fn removed_voter_shard(bus: &SpyBus) -> Rc<TestShard> {
+    let mut shard = test_shard(bus, 0, 1, FIRST_BOOT);
+    let mut inner = StreamsInner::default();
+    inner.cluster.metadata_transitions.insert(
+        5,
+        MetadataTransitionRecord {
+            operation_id: 5,
+            request_id: 1,
+            source: StoredConfiguration {
+                epoch: 0,
+                members: vec![0, 1, 2],
+                incarnations: Vec::new(),
+            },
+            target: StoredConfiguration {
+                epoch: 1,
+                members: vec![1, 2],
+                incarnations: vec![StorageIncarnation::from(101), StorageIncarnation::from(102)],
+            },
+            primary_node: 1,
+            staged_nodes: 0,
+            phase: BootstrapPhase::Cut {
+                cut_op: 5,
+                cut_view: 0,
+                target_view: 0,
+            },
+            created_at_us: 0,
+            updated_op: 5,
+        },
+    );
+    shard.plane.metadata_mut().mux_stm =
+        Rc::new(TestMux::new((Users::default(), (inner.into(), ()))));
+    Rc::new(shard)
+}
+
+/// `DeleteSegments` resolves an offset from the partition primary before it
+/// replicates, and the primary drops a query from a removed voter. A removed
+/// voter must refuse the request at once with `NotPrimary` instead, so the
+/// client retries on a current voter rather than waiting out the query timeout.
+#[test]
+fn removed_metadata_voter_refuses_delete_segments() {
+    let bus = SpyBus::default();
+    let header = routed(Operation::DeleteSegments, 1, 1);
+
+    let removed = removed_voter_shard(&bus);
+    assert!(
+        removed_voter_refuses(&removed, RequestClass::DeleteSegments, &header, true),
+        "a removed metadata voter must refuse DeleteSegments"
+    );
+
+    let voter = Rc::new(test_shard(&bus, 0, 1, FIRST_BOOT));
+    assert!(
+        !removed_voter_refuses(&voter, RequestClass::DeleteSegments, &header, true),
+        "a current voter resolves DeleteSegments itself"
+    );
 }

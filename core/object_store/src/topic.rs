@@ -45,12 +45,21 @@
 //! topic sets, so a size that it does not set is zero with its bit clear.
 //!
 //! The magic names the version. A reader refuses a magic it does not know.
+//!
+//! [`TopicObject::put_keeping_count`] also records the writer's applied
+//! metadata revision in the object's user metadata under
+//! [`TOPIC_METADATA_REVISION`] so a deposed primary from the same cluster
+//! cannot overwrite a newer snapshot, while the binary body stays `IGGYTOP3`
+//! for every reader.
 
 use crate::error::ObjectStoreError;
 use crate::layout::{KeyLayout, TopicKey};
 use crate::store::{ObjectStore, PutBody, PutMode, PutOptions};
 
 const MAGIC: u64 = u64::from_le_bytes(*b"IGGYTOP3");
+/// User metadata key storing the writer's applied metadata revision for
+/// same-cluster fencing in [`TopicObject::put_keeping_count`].
+pub const TOPIC_METADATA_REVISION: &str = "metadata-revision";
 /// The longest name, in bytes: the most that its one-byte length says.
 pub const MAX_TOPIC_NAME_LEN: usize = u8::MAX as usize;
 /// The bytes of every field but the bytes of the three names.
@@ -70,11 +79,13 @@ const READ_AHEAD_KEY: u8 = 2;
 /// Whether the topic still exists in its origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopicState {
+    /// The origin has the topic, and its objects in the store are in use.
     Live,
-    /// The origin deleted the topic. `deleted_at` is when it wrote the
-    /// tombstone, in microseconds since the Unix epoch. The topic's objects
-    /// stay in the store for a grace period after that.
+    /// The origin deleted the topic. The topic's objects stay in the store
+    /// for a grace period after that.
     Tombstone {
+        /// When the origin wrote the tombstone, in microseconds since the
+        /// Unix epoch.
         deleted_at: u64,
     },
 }
@@ -83,13 +94,15 @@ pub enum TopicState {
 /// so a reader needs it. The codes are those of the binary protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopicCompression {
+    /// The batches are stored as the producers sent them.
     None,
+    /// The messages of each batch are gzip-compressed.
     Gzip,
 }
 
 impl TopicCompression {
     #[must_use]
-    pub const fn code(self) -> u8 {
+    pub(crate) const fn code(self) -> u8 {
         match self {
             Self::None => 1,
             Self::Gzip => 2,
@@ -97,7 +110,7 @@ impl TopicCompression {
     }
 
     #[must_use]
-    pub const fn from_code(code: u8) -> Option<Self> {
+    pub(crate) const fn from_code(code: u8) -> Option<Self> {
         match code {
             1 => Some(Self::None),
             2 => Some(Self::Gzip),
@@ -113,22 +126,29 @@ pub enum TopicGeoMode {
     Geo,
     /// Replicate first and upload later, as a tiered topic does.
     GeoTiered,
+    /// A replicated local log that tiers into this store, and that peers
+    /// pull over the link between the clusters. A peer reads none of its
+    /// messages from the store: the object only lets a peer that reads the
+    /// store learn that the topic exists.
+    GeoLink,
 }
 
 impl TopicGeoMode {
     #[must_use]
-    pub const fn code(self) -> u8 {
+    pub(crate) const fn code(self) -> u8 {
         match self {
             Self::Geo => 1,
             Self::GeoTiered => 2,
+            Self::GeoLink => 3,
         }
     }
 
     #[must_use]
-    pub const fn from_code(code: u8) -> Option<Self> {
+    pub(crate) const fn from_code(code: u8) -> Option<Self> {
         match code {
             1 => Some(Self::Geo),
             2 => Some(Self::GeoTiered),
+            3 => Some(Self::GeoLink),
             _ => None,
         }
     }
@@ -144,9 +164,14 @@ pub struct TopicObject {
     /// The id of the cluster lifetime that owns the store, as the store
     /// identity object names it.
     pub cluster_uid: u128,
+    /// The name of the topic's stream in the origin, 1 to 255 bytes of
+    /// UTF-8.
     pub stream_name: String,
+    /// The name of the topic in the origin, 1 to 255 bytes of UTF-8.
     pub topic_name: String,
+    /// The partitions of the topic, which keep their ids in every cluster.
     pub partition_count: u32,
+    /// The codec of the topic's stored batches.
     pub compression: TopicCompression,
     /// The largest wire message that the origin takes, in bytes. No batch
     /// that a reader finds is larger.
@@ -156,12 +181,14 @@ pub struct TopicObject {
     pub message_expiry: u64,
     /// The most bytes that the topic holds, `u64::MAX` without a limit.
     pub max_topic_size: u64,
+    /// Whether a batch reaches the store before or after it commits.
     pub geo_mode: TopicGeoMode,
     /// When the origin created the topic, in microseconds since the Unix
     /// epoch, like the next timestamp.
     pub created_at: u64,
     /// When the origin built this object.
     pub published_at: u64,
+    /// Whether the origin still has the topic.
     pub state: TopicState,
     /// How long the origin keeps the topic's objects after it writes the
     /// tombstone, in microseconds, as the topic sets it. Zero when the topic
@@ -177,24 +204,53 @@ pub struct TopicObject {
     pub read_ahead: Option<u64>,
 }
 
+/// Why the bytes of a topic object are not a [`TopicObject`] that this build
+/// reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum TopicObjectError {
+    /// The object ends before its fields do, or is empty. It holds the
+    /// object's length.
     #[error("the topic object is {0} bytes, too short for its fields")]
     Truncated(usize),
+    /// The magic names a version that this build does not read. It holds the
+    /// magic.
     #[error("the topic object starts with {0:#018x}, a version this build does not read")]
     UnsupportedVersion(u64),
+    /// The object's length is not the length of its fields and checksum.
     #[error("the topic object is {len} bytes, and its fields take {expected}")]
-    WrongLength { len: usize, expected: usize },
+    WrongLength {
+        /// The bytes of the object.
+        len: usize,
+        /// The bytes that its fields and checksum take.
+        expected: usize,
+    },
+    /// The object's bytes do not hash to the checksum at its end.
     #[error(
         "the topic object's checksum is {stored:#010x}, and its bytes hash to {computed:#010x}"
     )]
-    ChecksumMismatch { stored: u32, computed: u32 },
+    ChecksumMismatch {
+        /// The checksum that the object carries.
+        stored: u32,
+        /// The CRC32C of the bytes before it.
+        computed: u32,
+    },
+    /// A name that is empty, longer than `MAX_TOPIC_NAME_LEN` bytes or not
+    /// UTF-8. It holds the name of the field.
     #[error("the topic object's {0} is empty, longer than 255 bytes or not UTF-8")]
     InvalidName(&'static str),
+    /// A field whose value this build does not know, such as a state or a
+    /// codec code, or a size that is not zero without its bit in
+    /// `read_cache_keys`. It holds the name of the field.
     #[error("the topic object's {0} holds a value that this build does not know")]
     InvalidField(&'static str),
+    /// The object describes another topic incarnation than its key names.
     #[error("the topic object under the key of {expected:?} describes {found:?}")]
-    KeyMismatch { expected: TopicKey, found: TopicKey },
+    KeyMismatch {
+        /// The incarnation of the key that the object was read under.
+        expected: TopicKey,
+        /// The incarnation that the object describes.
+        found: TopicKey,
+    },
 }
 
 /// What a read of a geo topic object found.
@@ -202,6 +258,7 @@ pub enum TopicObjectError {
 pub enum TopicRead {
     /// No object is under the key.
     Missing,
+    /// The object under the key, which describes the topic of the key.
     Found(TopicObject),
     /// Bytes that this build cannot read as the object of the topic under
     /// the key.
@@ -404,7 +461,46 @@ impl TopicObject {
         store: &S,
         layout: &KeyLayout,
     ) -> Result<(), ObjectStoreError> {
-        self.put_as(store, layout, PutMode::Overwrite).await
+        self.put_as(store, layout, PutMode::Overwrite, 0).await
+    }
+
+    /// Store this object under its key in the root of `layout`, recording
+    /// `metadata_revision` in its user metadata, over any object there.
+    ///
+    /// # Errors
+    /// [`ObjectStoreError::InvalidRequest`] for an object that
+    /// [`Self::encode`] refuses, and any error of the put.
+    pub async fn put_with_revision<S: ObjectStore>(
+        &self,
+        store: &S,
+        layout: &KeyLayout,
+        metadata_revision: u64,
+    ) -> Result<(), ObjectStoreError> {
+        self.put_as(store, layout, PutMode::Overwrite, metadata_revision)
+            .await
+    }
+
+    /// Read the [`TOPIC_METADATA_REVISION`] user metadata of the object under
+    /// `key`. Returns `Ok(None)` when no object exists under `key`, and
+    /// `Ok(Some(0))` when the object carries no revision header.
+    ///
+    /// # Errors
+    /// Any error of [`ObjectStore::head`] other than [`ObjectStoreError::NotFound`].
+    pub async fn read_metadata_revision<S: ObjectStore>(
+        store: &S,
+        layout: &KeyLayout,
+        key: &TopicKey,
+    ) -> Result<Option<u64>, ObjectStoreError> {
+        match store.head(&layout.topic_key(key)).await {
+            Ok(head) => Ok(Some(
+                head.metadata
+                    .get(TOPIC_METADATA_REVISION)
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0),
+            )),
+            Err(ObjectStoreError::NotFound { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Store this object under its key in the root of `layout`, with the
@@ -414,31 +510,35 @@ impl TopicObject {
     /// A partition takes messages once the object counts it, so a count must
     /// never go back. The writer that is behind, as a deposed metadata
     /// primary whose put lands late, keeps the count that it did not know.
+    /// Within one cluster, a put whose `metadata_revision` is lower than the
+    /// revision stored in [`TOPIC_METADATA_REVISION`] is refused with
+    /// [`ObjectStoreError::PreconditionFailed`].
     /// The put replaces only the object that it read, so a put that lands
     /// between the read and the write fails and a later pass reads again. A
     /// store that cannot replace on a condition fails the put, as an
     /// overwrite could take back a count that another writer stored.
     ///
     /// # Errors
-    /// [`ObjectStoreError::PreconditionFailed`] when another put replaced the
-    /// object after the read, [`ObjectStoreError::InvalidRequest`] for an
+    /// [`ObjectStoreError::PreconditionFailed`] when the same cluster stored a
+    /// newer revision or another put replaced the object after the read.
+    /// [`ObjectStoreError::InvalidRequest`] for an
     /// object that [`Self::encode`] refuses, and any error of the read or the
     /// put.
     pub async fn put_keeping_count<S: ObjectStore>(
         &self,
         store: &S,
         layout: &KeyLayout,
+        metadata_revision: u64,
     ) -> Result<u32, ObjectStoreError> {
         let key = layout.topic_key(&self.key);
         let mut filled_after_read = false;
-        let (mode, stored_count) = loop {
+        let (mode, stored) = loop {
             match store.get_range(&key, 0..MAX_TOPIC_OBJECT_LEN as u64).await {
                 Ok(range) => {
-                    let stored_count = Self::decode(&range.bytes)
+                    let stored = Self::decode(&range.bytes)
                         .ok()
-                        .filter(|stored| stored.key == self.key)
-                        .map(|stored| stored.partition_count);
-                    break (PutMode::IfMatch(range.etag), stored_count);
+                        .filter(|stored| stored.key == self.key);
+                    break (PutMode::IfMatch(range.etag), stored);
                 }
                 Err(ObjectStoreError::NotFound { .. }) => break (PutMode::IfAbsent, None),
                 // An empty object has no readable range.
@@ -459,11 +559,36 @@ impl TopicObject {
                 Err(error) => return Err(error),
             }
         };
+        if let (PutMode::IfMatch(etag), Some(stored)) = (&mode, &stored)
+            && stored.cluster_uid == self.cluster_uid
+        {
+            let head = match store.head(&key).await {
+                Ok(head) => head,
+                Err(ObjectStoreError::NotFound { .. }) => {
+                    return Err(ObjectStoreError::PreconditionFailed { key });
+                }
+                Err(error) => return Err(error),
+            };
+            if head.etag != *etag {
+                return Err(ObjectStoreError::PreconditionFailed { key });
+            }
+            let stored_revision = head
+                .metadata
+                .get(TOPIC_METADATA_REVISION)
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0);
+            if stored_revision > metadata_revision {
+                return Err(ObjectStoreError::PreconditionFailed { key });
+            }
+        }
+        let stored_count = stored.map(|stored| stored.partition_count);
         let object = Self {
             partition_count: self.partition_count.max(stored_count.unwrap_or(0)),
             ..self.clone()
         };
-        object.put_as(store, layout, mode).await?;
+        object
+            .put_as(store, layout, mode, metadata_revision)
+            .await?;
         Ok(object.partition_count)
     }
 
@@ -472,15 +597,22 @@ impl TopicObject {
         store: &S,
         layout: &KeyLayout,
         mode: PutMode,
+        metadata_revision: u64,
     ) -> Result<(), ObjectStoreError> {
         let body = self
             .encode()
             .map_err(|error| ObjectStoreError::InvalidRequest(error.to_string()))?;
-        let options = PutOptions {
+        let mut options = PutOptions {
             mode,
             crc32c: Some(crc32c::crc32c(&body)),
             ..PutOptions::default()
         };
+        if metadata_revision > 0 {
+            let _: Option<String> = options.metadata.insert(
+                TOPIC_METADATA_REVISION.to_owned(),
+                metadata_revision.to_string(),
+            );
+        }
         store
             .put(
                 &layout.topic_key(&self.key),
@@ -488,6 +620,7 @@ impl TopicObject {
                 &options,
             )
             .await
+            .map(drop)
     }
 }
 
@@ -578,6 +711,10 @@ impl<'a> Reader<'a> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use std::cell::RefCell;
     use std::ops::Range;
@@ -587,7 +724,7 @@ mod tests {
 
     use super::*;
     use crate::memory::MemoryStore;
-    use crate::store::{DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange};
+    use crate::store::{DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange, PutOutcome};
 
     const KEY: TopicKey = TopicKey {
         stream_id: 1,
@@ -869,11 +1006,18 @@ mod tests {
         }
         assert_eq!(TopicCompression::None.code(), 1);
         assert_eq!(TopicCompression::Gzip.code(), 2);
-        for mode in [TopicGeoMode::Geo, TopicGeoMode::GeoTiered] {
-            assert_eq!(TopicGeoMode::from_code(mode.code()), Some(mode));
+        for (mode, code) in [
+            (TopicGeoMode::Geo, 1),
+            (TopicGeoMode::GeoTiered, 2),
+            (TopicGeoMode::GeoLink, 3),
+        ] {
+            assert_eq!(mode.code(), code);
+            assert_eq!(TopicGeoMode::from_code(code), Some(mode));
         }
         for code in [0, 3, u8::MAX] {
             assert_eq!(TopicCompression::from_code(code), None);
+        }
+        for code in [0, 4, u8::MAX] {
             assert_eq!(TopicGeoMode::from_code(code), None);
         }
     }
@@ -975,7 +1119,7 @@ mod tests {
         let read = || block_on(TopicObject::read(&store, &layout, &KEY)).unwrap();
 
         assert_eq!(
-            block_on(counting(3).put_keeping_count(&store, &layout)).unwrap(),
+            block_on(counting(3).put_keeping_count(&store, &layout, 0)).unwrap(),
             3
         );
         assert_eq!(
@@ -984,7 +1128,7 @@ mod tests {
                     stream_name: "renamed".to_owned(),
                     ..counting(2)
                 }
-                .put_keeping_count(&store, &layout)
+                .put_keeping_count(&store, &layout, 0)
             )
             .unwrap(),
             3,
@@ -1000,15 +1144,56 @@ mod tests {
         block_on(
             counting(2)
                 .into_tombstone(9)
-                .put_keeping_count(&store, &layout),
+                .put_keeping_count(&store, &layout, 0),
         )
         .unwrap();
         assert_eq!(read(), TopicRead::Found(counting(3).into_tombstone(9)));
         assert_eq!(
-            block_on(counting(4).put_keeping_count(&store, &layout)).unwrap(),
+            block_on(counting(4).put_keeping_count(&store, &layout, 0)).unwrap(),
             4
         );
         assert_eq!(read(), TopicRead::Found(counting(4)));
+    }
+
+    #[test]
+    fn given_a_stored_object_with_a_newer_metadata_revision_when_putting_stale_should_refuse() {
+        let store = MemoryStore::new();
+        let layout = layout();
+        let newer = TopicObject {
+            geo_mode: TopicGeoMode::GeoTiered,
+            read_cache_size: Some(16 * 1024 * 1024),
+            ..object()
+        };
+        let stale = TopicObject {
+            geo_mode: TopicGeoMode::Geo,
+            read_cache_size: None,
+            ..object()
+        };
+
+        assert_eq!(
+            block_on(newer.put_keeping_count(&store, &layout, 10)).unwrap(),
+            newer.partition_count
+        );
+        assert_eq!(
+            block_on(TopicObject::read_metadata_revision(&store, &layout, &KEY)).unwrap(),
+            Some(10)
+        );
+        assert!(matches!(
+            block_on(stale.put_keeping_count(&store, &layout, 5)),
+            Err(ObjectStoreError::PreconditionFailed { .. })
+        ));
+        assert_eq!(
+            block_on(TopicObject::read(&store, &layout, &KEY)).unwrap(),
+            TopicRead::Found(newer.clone())
+        );
+
+        let tombstone_stale = newer.into_tombstone(99);
+        assert!(matches!(
+            block_on(tombstone_stale.put_keeping_count(&store, &layout, 5)),
+            Err(ObjectStoreError::PreconditionFailed { .. })
+        ));
+        let encoded = object().encode().unwrap();
+        assert_eq!(&encoded[..8], b"IGGYTOP3");
     }
 
     #[test]
@@ -1018,7 +1203,7 @@ mod tests {
         put_raw(&store, &KEY, Vec::new());
 
         assert_eq!(
-            block_on(counting(2).put_keeping_count(&store, &layout)).unwrap(),
+            block_on(counting(2).put_keeping_count(&store, &layout, 0)).unwrap(),
             2
         );
         let foreign = TopicObject {
@@ -1031,7 +1216,7 @@ mod tests {
         put_raw(&store, &KEY, foreign.encode().unwrap());
 
         assert_eq!(
-            block_on(counting(2).put_keeping_count(&store, &layout)).unwrap(),
+            block_on(counting(2).put_keeping_count(&store, &layout, 0)).unwrap(),
             2
         );
     }
@@ -1045,7 +1230,7 @@ mod tests {
             key: &str,
             body: PutBody,
             options: &PutOptions,
-        ) -> Result<(), ObjectStoreError> {
+        ) -> Result<PutOutcome, ObjectStoreError> {
             if options.mode != PutMode::Overwrite {
                 return Err(ObjectStoreError::Unsupported("a condition".to_owned()));
             }
@@ -1079,7 +1264,7 @@ mod tests {
         let layout = layout();
         put_raw(&store.0, &KEY, counting(3).encode().unwrap());
 
-        let result = block_on(counting(2).put_keeping_count(&store, &layout));
+        let result = block_on(counting(2).put_keeping_count(&store, &layout, 0));
 
         assert!(
             matches!(result, Err(ObjectStoreError::Unsupported(_))),
@@ -1104,7 +1289,7 @@ mod tests {
             key: &str,
             body: PutBody,
             options: &PutOptions,
-        ) -> Result<(), ObjectStoreError> {
+        ) -> Result<PutOutcome, ObjectStoreError> {
             self.store.put(key, body, options).await
         }
 
@@ -1149,7 +1334,7 @@ mod tests {
         };
 
         assert_eq!(
-            block_on(counting(2).put_keeping_count(&store, &layout)).unwrap(),
+            block_on(counting(2).put_keeping_count(&store, &layout, 0)).unwrap(),
             5
         );
         assert_eq!(
@@ -1164,7 +1349,7 @@ mod tests {
             ]),
             ..store
         };
-        let result = block_on(counting(2).put_keeping_count(&store, &layout));
+        let result = block_on(counting(2).put_keeping_count(&store, &layout, 0));
         assert!(
             matches!(result, Err(ObjectStoreError::PreconditionFailed { .. })),
             "emptied again after the second read: {result:?}"

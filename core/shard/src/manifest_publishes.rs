@@ -74,11 +74,13 @@ where
             return;
         };
         // A refused frame is staged again by the next tick.
-        let _ = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::PublishManifest {
-            namespace,
-            created_revision: partition.created_revision(),
-            now,
-        }));
+        let _: Option<()> = sender
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::PublishManifest {
+                namespace,
+                created_revision: partition.created_revision(),
+                now,
+            }))
+            .ok();
     }
 }
 
@@ -114,11 +116,25 @@ where
         let Some(sender) = self.senders.get(self.id as usize) else {
             return;
         };
-        let _ = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::PublishManifest {
-            namespace,
-            created_revision,
-            now,
-        }));
+        // The timer's next tick stages a refused pass again.
+        let _: Option<()> = sender
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::PublishManifest {
+                namespace,
+                created_revision,
+                now,
+            }))
+            .ok();
+    }
+
+    /// Settle any manifest publish results whose frame this shard's inbox
+    /// refused, so the partitions they belong to do not stay stuck waiting
+    /// for a later pass to drain them.
+    pub(crate) fn drain_undelivered_manifest_publishes(&self) {
+        let undelivered_results =
+            std::mem::take(&mut *self.undelivered_manifest_publishes.borrow_mut());
+        for finished in &undelivered_results {
+            self.on_manifest_publish_finished(finished);
+        }
     }
 
     /// Run a manifest pass over `namespace` on the pump. Does nothing on a
@@ -134,10 +150,7 @@ where
         };
         // Every pass settles all of them, whatever partition it is for, so a
         // result is not left waiting for a pass over a deleted partition.
-        let undelivered = std::mem::take(&mut *self.undelivered_manifest_publishes.borrow_mut());
-        for finished in &undelivered {
-            self.on_manifest_publish_finished(finished);
-        }
+        self.drain_undelivered_manifest_publishes();
 
         // Looked up first: a publish that cannot report back is not started.
         let Some(sender) = self.senders.get(self.id as usize).cloned() else {
@@ -149,25 +162,33 @@ where
         if partition.created_revision() != created_revision {
             return;
         }
-        let Some((id, manifest, scope)) = partition.begin_manifest_publish(now) else {
+        let Some((id, mut manifest, base, scope)) = partition.begin_manifest_publish(now) else {
             if partition.manifest_store_held(now) {
-                self.manifests_held
+                let _: bool = self
+                    .manifests_held
                     .borrow_mut()
                     .insert((namespace, created_revision));
             }
             return;
         };
+        // The cluster lifetime that the store check found, as fresh objects
+        // name it: views compare only within one.
+        manifest.writer.cluster_uid = self.fresh_cluster_uid();
+        let prior_end = partition.prior_configuration_end();
         let undelivered = Rc::clone(&self.undelivered_manifest_publishes);
         // Through the bus, not the runtime directly: the simulator supplies
         // its own executor.
         self.bus.spawn(async move {
-            let finished = Box::new(FinishedManifestPublish {
+            let finished_publish = Box::new(FinishedManifestPublish {
                 namespace,
                 created_revision,
                 id,
-                outcome: publisher.publish(manifest, scope).await,
+                outcome: publisher
+                    .publish_with_frontier(manifest, base, scope, prior_end)
+                    .await,
             });
-            let frame = ShardFrame::lifecycle(LifecycleFrame::ManifestPublishFinished(finished));
+            let frame =
+                ShardFrame::lifecycle(LifecycleFrame::ManifestPublishFinished(finished_publish));
             // The partition starts no other publish until it sees this
             // result, so a refused frame must not lose it.
             if let Err(
@@ -199,7 +220,8 @@ where
                 }
                 self.stage_manifest_pass(namespace, partition, now);
             }
-            self.manifests_held
+            let _: bool = self
+                .manifests_held
                 .borrow_mut()
                 .remove(&(namespace, created_revision));
         }

@@ -24,7 +24,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-pub const STORAGE_IDENTITY_FILE: &str = "storage.identity";
+pub(crate) const STORAGE_IDENTITY_FILE: &str = "storage.identity";
 const STORAGE_IDENTITY_TEMPORARY_FILE: &str = "storage.identity.tmp";
 /// "SIDN".
 const MAGIC: u32 = 0x5349_444E;
@@ -35,38 +35,64 @@ const CHECKSUM_OFFSET: usize = ENCODED_LEN - 8;
 
 /// The durable identity of this node's disk, minted once and never rewritten.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StorageIdentity {
+pub(crate) struct StorageIdentity {
     pub cluster: u128,
     pub node_id: u8,
     pub storage_incarnation: StorageIncarnation,
 }
 
+/// The identity of this node's disk, and whether this boot minted it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LoadedIdentity {
+    pub identity: StorageIdentity,
+    pub minted: bool,
+}
+
+/// Why the storage identity of this disk cannot be read, checked or minted.
+/// Each error refuses boot, and a present file is never replaced.
 #[derive(Debug, Error)]
 pub enum StorageIdentityError {
+    /// Opening, reading or publishing the identity file, or locking the data
+    /// directory before a mint, failed.
     #[error("cannot read or write the storage identity at {path}: {source}")]
     Io {
+        /// The identity file, or the data directory when its lock failed.
         path: PathBuf,
+        /// What the operating system reported.
         #[source]
         source: std::io::Error,
     },
+    /// The file has the wrong length, magic, version or checksum, or holds
+    /// no bound storage incarnation.
     #[error(
         "the storage identity at {path} does not verify. Boot is refused and no new identity is minted for this disk"
     )]
-    Corrupt { path: PathBuf },
+    Corrupt {
+        /// The identity file, kept as it is.
+        path: PathBuf,
+    },
+    /// The identity was minted for another cluster.
     #[error(
         "the storage identity at {path} belongs to cluster {found:032x}, this node is configured for cluster {expected:032x}"
     )]
     ClusterMismatch {
+        /// The identity file.
         path: PathBuf,
+        /// The cluster ID that this node derives from `cluster.name`.
         expected: u128,
+        /// The cluster ID in the file.
         found: u128,
     },
+    /// The identity was minted for another node ID.
     #[error(
         "the storage identity at {path} belongs to node {found}, this node is configured as node {expected}"
     )]
     NodeMismatch {
+        /// The identity file.
         path: PathBuf,
+        /// The node ID that this node runs as.
         expected: u8,
+        /// The node ID in the file.
         found: u8,
     },
 }
@@ -107,12 +133,27 @@ impl StorageIdentity {
     }
 }
 
+/// Encode the storage identity in the format published by the server.
+#[must_use]
+pub fn encode(
+    cluster: u128,
+    node_id: u8,
+    storage_incarnation: StorageIncarnation,
+) -> [u8; ENCODED_LEN] {
+    StorageIdentity {
+        cluster,
+        node_id,
+        storage_incarnation,
+    }
+    .to_bytes()
+}
+
 /// Read the storage identity in `directory`, `None` when none was minted.
 ///
 /// # Errors
 /// A present file that does not verify, or that names another cluster or
 /// node, refuses boot. It is never replaced.
-pub async fn load(
+pub(crate) async fn load(
     directory: &Path,
     cluster: u128,
     node_id: u8,
@@ -157,17 +198,22 @@ pub async fn load(
     Ok(Some(identity))
 }
 
-/// The storage identity in `directory`, minted when none exists.
+/// The storage identity in `directory`, minted when none exists. Of two boots
+/// that race for the mint, only the one that published the identity minted it.
 ///
 /// # Errors
 /// The refusals of [`load`], or an I/O error while publishing a new identity.
-pub async fn load_or_mint(
+pub(crate) async fn load_or_mint(
     directory: &Path,
     cluster: u128,
     node_id: u8,
-) -> Result<StorageIdentity, StorageIdentityError> {
+) -> Result<LoadedIdentity, StorageIdentityError> {
+    let loaded = |identity| LoadedIdentity {
+        identity,
+        minted: false,
+    };
     if let Some(identity) = load(directory, cluster, node_id).await? {
-        return Ok(identity);
+        return Ok(loaded(identity));
     }
     let lock_directory = directory.to_owned();
     let _publication_lock = run_blocking("iggy-storage-identity", move || {
@@ -181,7 +227,7 @@ pub async fn load_or_mint(
         source,
     })?;
     if let Some(identity) = load(directory, cluster, node_id).await? {
-        return Ok(identity);
+        return Ok(loaded(identity));
     }
     let identity = StorageIdentity {
         cluster,
@@ -200,7 +246,10 @@ pub async fn load_or_mint(
         path: directory.join(STORAGE_IDENTITY_FILE),
         source,
     })?;
-    Ok(identity)
+    Ok(LoadedIdentity {
+        identity,
+        minted: true,
+    })
 }
 
 /// Write `bytes` as `name` in `directory` through a synced temporary file, a
@@ -226,7 +275,9 @@ pub(crate) async fn publish_file(
     }
     .await;
     if let Err(error) = prepared {
-        let _ = compio::fs::remove_file(&temporary).await;
+        // The failed publish is the error to return. The next publish
+        // truncates a temporary file left behind.
+        let _: Option<()> = compio::fs::remove_file(&temporary).await.ok();
         return Err(error);
     }
     compio::fs::File::open(directory)
@@ -237,6 +288,10 @@ pub(crate) async fn publish_file(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
@@ -256,11 +311,22 @@ mod tests {
         );
         let mint = || load_or_mint(directory.path(), CLUSTER, NODE);
         let (first, second) = futures::join!(mint(), mint());
-        let minted = first.expect("first boot");
+        let (first, second) = (first.expect("first boot"), second.expect("second boot"));
+        let minted = first.identity;
         assert!(minted.storage_incarnation.is_bound());
-        assert_eq!(second.expect("second boot"), minted);
-        let reloaded = mint().await.expect("reloaded");
-        assert_eq!(reloaded, minted, "an identity is never minted twice");
+        assert_eq!(second.identity, minted);
+        assert_ne!(
+            first.minted, second.minted,
+            "only the boot that created the identity minted it"
+        );
+        assert_eq!(
+            mint().await.expect("reloaded"),
+            LoadedIdentity {
+                identity: minted,
+                minted: false,
+            },
+            "an identity is never minted twice"
+        );
         assert_eq!(
             load(directory.path(), CLUSTER, NODE)
                 .await
@@ -291,7 +357,8 @@ mod tests {
         let directory = tempdir().expect("temporary directory");
         let minted = load_or_mint(directory.path(), CLUSTER, NODE)
             .await
-            .expect("minted");
+            .expect("minted")
+            .identity;
         let path = directory.path().join(STORAGE_IDENTITY_FILE);
         let intact = std::fs::read(&path).expect("identity bytes");
         let mut corruptions = Vec::new();
@@ -339,7 +406,8 @@ mod tests {
         );
         let minted = load_or_mint(torn.path(), CLUSTER, NODE)
             .await
-            .expect("minted over a torn temporary file");
+            .expect("minted over a torn temporary file")
+            .identity;
         assert_eq!(
             load(torn.path(), CLUSTER, NODE).await.expect("readable"),
             Some(minted)
@@ -367,7 +435,10 @@ mod tests {
             load_or_mint(published.path(), CLUSTER, NODE)
                 .await
                 .expect("loads"),
-            whole
+            LoadedIdentity {
+                identity: whole,
+                minted: false,
+            }
         );
     }
 }

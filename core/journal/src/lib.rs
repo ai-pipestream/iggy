@@ -15,6 +15,20 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Write-ahead journals of the Iggy server.
+//!
+//! [`prepare_journal::PrepareJournal`] is the metadata WAL of a replica, in
+//! one file. [`PartitionPrepareJournal`] is the prepare WAL of one partition
+//! log, on a [`durable_storage::DurableStorage`]. [`superblock`] keeps one
+//! small record durable across crashes. Each journal belongs to one shard.
+
+#![expect(
+    clippy::future_not_send,
+    reason = "every journal lives on one compio shard thread, and its futures borrow `Cell`, \
+              `RefCell` and `Rc` state that never crosses threads"
+)]
+
+use server_common::fatal::{FatalReason, fatal};
 use std::io;
 use std::ops::{Deref, RangeInclusive};
 use std::rc::Rc;
@@ -28,23 +42,55 @@ pub mod durable_storage;
 pub mod file_storage;
 pub mod local_gate;
 pub mod prepare_journal;
+/// A storage that reads the disk and keeps every change in memory.
+pub mod read_only_storage;
 pub mod superblock;
+mod temporary_files;
 #[cfg(test)]
 mod test_process;
 mod write_back;
 
+/// The log of prepares a consensus replica appends to and repairs from.
 pub trait Journal {
+    /// Header of an entry, which carries its op, checksum and parent.
     type Header;
+    /// A whole entry: its header and body.
     type Entry;
+    /// Borrow of a header the journal holds. An implementation may block
+    /// changes to its index while one is alive.
     type HeaderRef<'a>: Deref<Target = Self::Header>
     where
         Self: 'a;
 
+    /// The header stored under `idx`, or `None` if there is none.
     fn header(&self, idx: usize) -> Option<Self::HeaderRef<'_>>;
+    /// The header of the op just below `header`, or `None` at op 0 or when the
+    /// journal does not hold that op.
     fn previous_header(&self, header: &Self::Header) -> Option<Self::HeaderRef<'_>>;
 
+    /// Store `entry`.
+    ///
+    /// # Errors
+    /// I/O error if the entry cannot be stored.
     fn append(&self, entry: Self::Entry) -> impl Future<Output = io::Result<()>>;
+    /// Read back the entry that `header` names, or `None` when the journal
+    /// does not hold it or cannot read it.
     fn entry(&self, header: &Self::Header) -> impl Future<Output = Option<Self::Entry>>;
+
+    /// Why the journal refuses all further I/O, or `None` while it works.
+    ///
+    /// [`Self::header`] and [`Self::last_op`] still answer then, from an index
+    /// that no longer matches the disk, so a caller must not vouch for an entry
+    /// from them alone.
+    fn poison_reason(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Operator-facing poison details (failing stage, WAL path, and underlying
+    /// I/O error), or `None` while the journal works.
+    fn poison_report(&self) -> Option<String> {
+        self.poison_reason().map(str::to_owned)
+    }
 
     /// Number of entries that can be appended before the journal would need
     /// to evict un-snapshotted slots. Returns `None` for journals that don't persist to disk.
@@ -77,6 +123,21 @@ pub trait Journal {
     /// # Errors
     /// I/O error if the rewrite fails.
     fn remove_range(&self, ops: RangeInclusive<u64>) -> impl Future<Output = io::Result<usize>>;
+
+    /// Remove the listed operations in one rewrite without advancing the
+    /// snapshot floor, preserving every other resident entry.
+    ///
+    /// # Errors
+    /// I/O error if the rewrite fails.
+    fn remove_ops(&self, ops: &[u64]) -> impl Future<Output = io::Result<usize>> {
+        async move {
+            let mut removed = 0;
+            for &op in ops {
+                removed += self.remove_range(op..=op).await?;
+            }
+            Ok(removed)
+        }
+    }
 
     /// Highest op the index holds. Not derivable from [`Self::header`]: a caller
     /// looking for a suffix ABOVE some op has no bound to probe up to.
@@ -112,9 +173,12 @@ pub trait Journal {
     fn set_snapshot_op(&self, op: u64);
 }
 
+/// Access to the [`Journal`] of a replica through whatever owns it.
 pub trait JournalHandle {
+    /// The journal behind the handle.
     type Target: Journal;
 
+    /// Borrow the journal.
     fn handle(&self) -> &Self::Target;
 }
 
@@ -127,6 +191,24 @@ impl<T: JournalHandle> JournalHandle for Rc<T> {
 
     fn handle(&self) -> &Self::Target {
         (**self).handle()
+    }
+}
+
+/// Stops the process once the metadata journal has poisoned itself.
+///
+/// The index then no longer matches the file, and only a new scan of the WAL
+/// repairs that. Every step that sends on the word of the index calls this
+/// first. A primary would otherwise keep its backups from electing another while
+/// each write fails, and a backup would vouch for entries that it cannot read.
+pub fn stop_on_poisoned_journal<J: Journal>(journal: &J) {
+    if let Some(report) = journal.poison_report() {
+        fatal(
+            FatalReason::MetadataJournalPoisoned,
+            &format!(
+                "the metadata WAL is poisoned at {report} and accepts no more I/O. This node \
+                 stops, and the next start scans the WAL again"
+            ),
+        );
     }
 }
 
@@ -175,5 +257,6 @@ mod tests {
     fn given_a_journal_without_slots_when_asking_for_capacity_should_report_no_bound() {
         assert_eq!(DefaultJournal.slot_count(), None);
         assert_eq!(DefaultJournal.remaining_capacity(), None);
+        assert_eq!(DefaultJournal.poison_reason(), None);
     }
 }

@@ -61,7 +61,9 @@ use crate::Simulator;
 use crate::bus::SharedSimOutbox;
 use crate::client::SimClient;
 use crate::deps::SimSuperblock;
+use crate::metadata_read_frontier_tests::partition_fresh;
 use crate::packet::{Packet, PacketSimulatorOptions, ProcessId};
+use crate::partition_repair_driver_tests::step_until_true;
 
 const REPLICAS: u8 = 3;
 /// Leads view 0.
@@ -71,6 +73,8 @@ const CLIENT_ID: u128 = 1;
 const SEND_TICKS: usize = 2000;
 /// Ticks the replicas get to elect a primary, or to all commit what one did.
 const SETTLE_TICKS: usize = 5000;
+/// Ticks the replicas get to prove that their metadata is fresh.
+const FRESHNESS_TICKS: u32 = 2000;
 
 /// One executor for every shard of every replica, so all reach one store.
 #[derive(Clone)]
@@ -139,6 +143,13 @@ fn placing_cluster_of(
     for replica in 0..REPLICAS {
         wire_store(&sim, replica, &store);
     }
+    // A send goes straight to the shard here, past the dispatch that turns it away until the metadata is fresh.
+    assert!(
+        step_until_true(&mut sim, FRESHNESS_TICKS, |sim| {
+            (0..REPLICAS).all(|replica| partition_fresh(sim, replica))
+        }),
+        "every replica proves that its metadata is fresh"
+    );
     (sim, client, store)
 }
 
@@ -497,24 +508,17 @@ fn store_unnamed_object(store: &Shared, replica: u8) -> u128 {
     object
 }
 
-/// Run a sweep of `replica`'s fresh objects at `now`, and return whether
-/// every shard of the replica answered it.
-fn sweep(sim: &mut Simulator, replica: u8, now: IggyTimestamp) -> bool {
+fn sweep(sim: &mut Simulator, replica: u8, elapsed: Duration) -> bool {
     let first = Rc::clone(&sim.replicas[usize::from(replica)].shards[0]);
     let settled = first.fresh_sweeps_settled();
-    first.request_sweep_fresh_objects(now);
-    let mut answered = false;
+    first.request_sweep_fresh_objects_at(
+        IggyTimestamp::from(sim.realtime_micros()),
+        u64::try_from(elapsed.as_micros()).unwrap(),
+    );
     for _ in 0..SWEEP_TICKS {
         sim.step();
-        answered |= first.fresh_sweeps_settled() > settled;
     }
-    answered
-}
-
-/// A time one grace period and a second after `now`.
-fn past_grace(now: IggyTimestamp) -> IggyTimestamp {
-    let grace = u64::try_from(FRESH_OBJECT_GRACE.as_micros()).expect("the grace fits");
-    IggyTimestamp::from(now.as_micros() + grace + 1_000_000)
+    first.fresh_sweeps_settled() > settled
 }
 
 /// The first shard of a replica sweeps for all of them. The partition here
@@ -545,11 +549,31 @@ fn given_a_partition_on_the_second_shard_when_the_first_sweeps_should_keep_what_
     let named = fresh_objects(&store);
     let unnamed = store_unnamed_object(&store, PRIMARY);
     let other_replica = store_unnamed_object(&store, PRIMARY + 1);
-    let now = IggyTimestamp::from(1_700_000_000_000_000);
-
-    assert!(sweep(&mut sim, PRIMARY, now));
-    assert!(fresh_objects(&store).contains(&unnamed), "the grace runs");
-    assert!(sweep(&mut sim, PRIMARY, past_grace(now)));
+    let first = Rc::clone(&sim.replicas[usize::from(PRIMARY)].shards[0]);
+    sim.replicas[usize::from(PRIMARY + 1)].shards[0]
+        .set_fresh_sweep_pace(NO_CONFIRMATION, partitions::FRESH_OBJECTS_PER_SWEEP);
+    first.set_fresh_sweep_pace(Duration::from_secs(1), partitions::FRESH_OBJECTS_PER_SWEEP);
+    let settled = first.fresh_sweeps_settled();
+    assert!(step_until_true(&mut sim, FRESHNESS_TICKS, |_| {
+        first.fresh_sweeps_settled() > settled
+    }));
+    sim.set_clock_skew_micros(3_600_000_000);
+    assert!(step_until_true(&mut sim, FRESHNESS_TICKS, |_| {
+        first.fresh_sweeps_settled() > settled + 1
+    }));
+    assert!(
+        fresh_objects(&store).contains(&unnamed),
+        "a wall clock jump cannot end grace"
+    );
+    sim.set_clock_skew_micros(0);
+    let grace_ticks =
+        u32::try_from(FRESH_OBJECT_GRACE.as_micros() / shard::CONSENSUS_TICK_INTERVAL.as_micros())
+            .unwrap();
+    assert!(step_until_true(
+        &mut sim,
+        grace_ticks + FRESHNESS_TICKS,
+        |_| { !fresh_objects(&store).contains(&unnamed) }
+    ));
 
     let left = fresh_objects(&store);
     assert!(!left.contains(&unnamed));
@@ -587,11 +611,11 @@ fn given_a_replica_in_a_view_change_when_it_sweeps_should_delete_nothing() {
     let answer = submit_send(&mut sim, &client, PRIMARY, &payload(0));
     assert!(wait_for(&mut sim, &answer) && sent_was_committed(&answer));
     settle_at(&mut sim, 0);
-    let now = IggyTimestamp::from(1_700_000_000_000_000);
+    let now = Duration::ZERO;
 
     let swept = store_unnamed_object(&store, BACKUP);
     assert!(sweep(&mut sim, BACKUP, now));
-    assert!(sweep(&mut sim, BACKUP, past_grace(now)));
+    assert!(sweep(&mut sim, BACKUP, now + FRESH_OBJECT_GRACE));
     assert!(!fresh_objects(&store).contains(&swept));
 
     // The other backup stays up, so this one starts a view change. It
@@ -620,10 +644,10 @@ fn given_a_replica_in_a_view_change_when_it_sweeps_should_delete_nothing() {
     }
 
     let kept = store_unnamed_object(&store, BACKUP);
-    let later = past_grace(now);
+    let later = now + FRESH_OBJECT_GRACE;
     assert!(!sweep(&mut sim, BACKUP, later));
-    assert!(!sweep(&mut sim, BACKUP, past_grace(later)));
-    assert!(!sweep(&mut sim, BACKUP, past_grace(past_grace(later))));
+    assert!(!sweep(&mut sim, BACKUP, later + FRESH_OBJECT_GRACE));
+    assert!(!sweep(&mut sim, BACKUP, later + FRESH_OBJECT_GRACE * 2));
 
     assert!(!in_normal_status(&sim));
     assert!(fresh_objects(&store).contains(&kept));
@@ -851,6 +875,9 @@ fn given_a_backup_that_was_down_for_many_sends_when_it_restarts_should_catch_up_
 /// found another primary's segment waits before the next one.
 const REWRITE_TICKS: usize = 10_000;
 
+/// Sends in each round of the rewrite scenario with primary changes.
+const SENDS_PER_ROUND: usize = 3;
+
 /// Rewrites into the store. While `holds` is set it stores the segment and
 /// never reports it, so the primary that started the rewrite sends no
 /// command for it.
@@ -979,17 +1006,13 @@ fn change_primary(
 /// group committed and the store holds, so the long-term log ends as one run
 /// of offsets with no gap and no offset twice.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn given_a_primary_change_at_each_step_of_a_rewrite_when_the_next_primary_goes_on_should_leave_no_gap_and_no_repeat()
  {
-    const SENDS_PER_ROUND: usize = 3;
     for seed in SCENARIO_SEEDS {
         let (mut sim, client, store, held) = rewriting_cluster(seed);
         let mut sent = 0;
         let mut send_round = |sim: &mut Simulator| {
-            for index in sent..sent + SENDS_PER_ROUND {
-                send_until_committed(sim, &client, index);
-            }
+            send_round_from(sim, &client, sent);
             sent += SENDS_PER_ROUND;
             assert_eq!(settle_everywhere(sim), sent as u64 - 1, "seed {seed:#x}");
             sent as u64 - 1
@@ -1003,12 +1026,7 @@ fn given_a_primary_change_at_each_step_of_a_rewrite_when_the_next_primary_goes_o
         let leader = await_primary(&mut sim);
         held.set(true);
         request_rewrite(&sim, leader);
-        for _ in 0..REWRITE_TICKS {
-            if !stored_segments(&store).is_empty() {
-                break;
-            }
-            sim.step();
-        }
+        step_until_done(&mut sim, |_| !stored_segments(&store).is_empty());
         assert_eq!(stored_segments(&store), [0], "seed {seed:#x}");
         assert!(
             floors(&sim).iter().all(Option::is_none),
@@ -1017,8 +1035,7 @@ fn given_a_primary_change_at_each_step_of_a_rewrite_when_the_next_primary_goes_o
         let leader = change_primary(&mut sim, &store, &held, leader, seed);
         held.set(false);
         let committed = send_round(&mut sim);
-        request_rewrite(&sim, leader);
-        settle_floors_at(&mut sim, committed);
+        rewrite_and_settle(&mut sim, leader, committed);
         assert!(stored_up_to < committed, "seed {seed:#x}");
         assert_eq!(
             long_term_log(&sim, leader),
@@ -1034,21 +1051,8 @@ fn given_a_primary_change_at_each_step_of_a_rewrite_when_the_next_primary_goes_o
         let leader = await_primary(&mut sim);
         let backups: Vec<u8> = (0..REPLICAS).filter(|replica| *replica != leader).collect();
         request_rewrite(&sim, leader);
-        let registered = |sim: &Simulator| {
-            with_partition(sim, leader, |partition| {
-                partition.long_term_log().is_some_and(|log| {
-                    log.registrations()
-                        .iter()
-                        .any(|registration| registration.start_offset == log.next_start())
-                })
-            })
-        };
-        for _ in 0..REWRITE_TICKS {
-            if registered(&sim) {
-                break;
-            }
-            sim.step();
-        }
+        let registered = |sim: &Simulator| segment_registered(sim, leader);
+        step_until_done(&mut sim, registered);
         assert!(
             registered(&sim),
             "the registration of the segment commits, seed {seed:#x}"
@@ -1057,30 +1061,9 @@ fn given_a_primary_change_at_each_step_of_a_rewrite_when_the_next_primary_goes_o
             floors(&sim).iter().all(|floor| *floor < Some(committed)),
             "nothing is published before the backups stop answering, seed {seed:#x}"
         );
-        for backup in &backups {
-            *sim.network
-                .link_drop_packet_fn(ProcessId::Replica(*backup), ProcessId::Replica(leader)) =
-                Some(|packet: &Packet| packet.message.header().command == Command::PrepareOk);
-        }
-        let command_sent = |sim: &Simulator| {
-            let op = with_partition(sim, leader, |partition| {
-                partition
-                    .unpublished_segment()
-                    .map(|_| partition.consensus().sequencer().current_sequence())
-            });
-            op.is_some_and(|op| {
-                backups.iter().all(|backup| {
-                    sim.partition_journaled_header(usize::from(*backup), namespace(), op)
-                        .is_some_and(|header| header.operation == Operation::StateMachineCommand)
-                })
-            })
-        };
-        for _ in 0..REWRITE_TICKS {
-            if command_sent(&sim) {
-                break;
-            }
-            sim.step();
-        }
+        hold_prepare_oks(&mut sim, &backups, leader, true);
+        let command_sent = |sim: &Simulator| backups_journaled_command(sim, leader, &backups);
+        step_until_done(&mut sim, command_sent);
         assert!(
             command_sent(&sim),
             "the backups hold the command, seed {seed:#x}"
@@ -1089,23 +1072,17 @@ fn given_a_primary_change_at_each_step_of_a_rewrite_when_the_next_primary_goes_o
             floors(&sim).iter().all(|floor| *floor < Some(committed)),
             "the command did not commit, seed {seed:#x}"
         );
-        for backup in &backups {
-            *sim.network
-                .link_drop_packet_fn(ProcessId::Replica(*backup), ProcessId::Replica(leader)) =
-                None;
-        }
+        hold_prepare_oks(&mut sim, &backups, leader, false);
         let leader = change_primary(&mut sim, &store, &held, leader, seed);
         settle_everywhere(&mut sim);
         settle_floors_at(&mut sim, committed);
 
         // The command commits, and then the primary stops.
         let committed = send_round(&mut sim);
-        request_rewrite(&sim, leader);
-        settle_floors_at(&mut sim, committed);
+        rewrite_and_settle(&mut sim, leader, committed);
         let leader = change_primary(&mut sim, &store, &held, leader, seed);
         let committed = send_round(&mut sim);
-        request_rewrite(&sim, leader);
-        settle_floors_at(&mut sim, committed);
+        rewrite_and_settle(&mut sim, leader, committed);
 
         let log = long_term_log(&sim, leader);
         assert_eq!(log.first().map(|first| first.0), Some(0), "seed {seed:#x}");
@@ -1144,6 +1121,69 @@ fn given_a_primary_change_at_each_step_of_a_rewrite_when_the_next_primary_goes_o
             );
         }
     }
+}
+
+/// Send [`SENDS_PER_ROUND`] payloads from `first` on, each until it commits.
+fn send_round_from(sim: &mut Simulator, client: &SimClient, first: usize) {
+    for index in first..first + SENDS_PER_ROUND {
+        send_until_committed(sim, client, index);
+    }
+}
+
+/// Step until `done` holds, checking it before each step, for at most
+/// [`REWRITE_TICKS`] steps.
+fn step_until_done(sim: &mut Simulator, done: impl Fn(&Simulator) -> bool) {
+    for _ in 0..REWRITE_TICKS {
+        if done(sim) {
+            break;
+        }
+        sim.step();
+    }
+}
+
+/// Ask `leader` to rewrite its segments, then step until the long-term floor
+/// of every live replica is `committed`.
+fn rewrite_and_settle(sim: &mut Simulator, leader: u8, committed: u64) {
+    request_rewrite(sim, leader);
+    settle_floors_at(sim, committed);
+}
+
+/// Whether `leader` registered the segment that starts at the next start of
+/// its long-term log.
+fn segment_registered(sim: &Simulator, leader: u8) -> bool {
+    with_partition(sim, leader, |partition| {
+        partition.long_term_log().is_some_and(|log| {
+            log.registrations()
+                .iter()
+                .any(|registration| registration.start_offset == log.next_start())
+        })
+    })
+}
+
+/// Drop the `PrepareOk`s from `backups` to `leader` if `hold`, else let them
+/// through.
+fn hold_prepare_oks(sim: &mut Simulator, backups: &[u8], leader: u8, hold: bool) {
+    for backup in backups {
+        *sim.network
+            .link_drop_packet_fn(ProcessId::Replica(*backup), ProcessId::Replica(leader)) =
+            hold.then_some(|packet: &Packet| packet.message.header().command == Command::PrepareOk);
+    }
+}
+
+/// Whether every one of `backups` journaled the command of the segment that
+/// `leader` did not publish yet.
+fn backups_journaled_command(sim: &Simulator, leader: u8, backups: &[u8]) -> bool {
+    let op = with_partition(sim, leader, |partition| {
+        partition
+            .unpublished_segment()
+            .map(|_| partition.consensus().sequencer().current_sequence())
+    });
+    op.is_some_and(|op| {
+        backups.iter().all(|backup| {
+            sim.partition_journaled_header(usize::from(*backup), namespace(), op)
+                .is_some_and(|header| header.operation == Operation::StateMachineCommand)
+        })
+    })
 }
 
 /// Drop every packet between `replica` and the other two, or let them pass
@@ -1207,13 +1247,13 @@ fn given_a_backup_cut_off_for_longer_than_the_grace_when_the_writer_sweeps_shoul
         };
         assert!(behind(&mut sim), "seed {seed:#x}");
 
-        let unnamed_since = IggyTimestamp::from(1_700_000_000_000_000);
-        let grace = u64::try_from(FRESH_OBJECT_GRACE.as_micros()).expect("the grace fits");
-        assert!(sweep(&mut sim, PRIMARY, unnamed_since));
+        assert!(sweep(&mut sim, PRIMARY, Duration::ZERO));
         assert!(sweep(
             &mut sim,
             PRIMARY,
-            IggyTimestamp::from(unnamed_since.as_micros() + grace - 1)
+            FRESH_OBJECT_GRACE
+                .checked_sub(Duration::from_micros(1))
+                .unwrap()
         ));
         assert_eq!(
             fresh_objects(&store),
@@ -1221,7 +1261,7 @@ fn given_a_backup_cut_off_for_longer_than_the_grace_when_the_writer_sweeps_shoul
             "the backup can read the objects until the grace period ends, seed {seed:#x}"
         );
 
-        assert!(sweep(&mut sim, PRIMARY, past_grace(unnamed_since)));
+        assert!(sweep(&mut sim, PRIMARY, FRESH_OBJECT_GRACE));
         assert_eq!(
             fresh_objects(&store),
             Vec::<u128>::new(),

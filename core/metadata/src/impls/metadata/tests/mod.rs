@@ -15,12 +15,25 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    clippy::let_underscore_untyped,
+    clippy::let_underscore_must_use,
+    reason = "test code discards the results that it does not assert on, reuses names for \
+              each step, and ignores the outcome of setup steps"
+)]
+
 #[cfg(feature = "simulator")]
 use super::segments::merge_listed_segment;
 use super::*;
 use crate::impls::recovery::{RecoveryError, ReplicaIdentity, recover};
 use crate::stm::StateHandler;
 use crate::stm::authz::GatedApply;
+
+use crate::stm::cluster::tests::{learner_fixture, movable};
+use crate::stm::cluster::{MetadataTransitionRecord, StoredConfiguration};
+
 use crate::stm::consumer_group::JoinConsumerGroupRequest;
 use crate::stm::lifecycle::{
     CompleteLifecycleRequest, LifecycleCompletion, apply_with_lifecycle_completion,
@@ -50,6 +63,8 @@ use consensus::{
 };
 use server_common::tracing_capture::{LoggedEvent, logged_events, logged_events_while};
 
+use futures::FutureExt;
+
 use super::segments::listed_segment_payload;
 use iggy_binary_protocol::codes::CREATE_USER_CODE;
 use iggy_binary_protocol::primitives::metadata_changes::{
@@ -59,7 +74,10 @@ use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssi
 use iggy_binary_protocol::primitives::permissions::{
     WireGlobalPermissions, WirePermissions, WireStreamPermissions,
 };
-use iggy_binary_protocol::requests::cluster::WireClusterAction;
+
+use iggy_binary_protocol::requests::cluster::{
+    WireClusterAction, WireMovePartition, WirePromoteMetadataVoters,
+};
 use iggy_binary_protocol::requests::consumer_groups::CreateConsumerGroupRequest;
 use iggy_binary_protocol::requests::partitions::{
     CreatePartitionsRequest as WireCreatePartitionsRequest,
@@ -104,6 +122,7 @@ use std::time::{Duration, Instant};
 mod admission;
 mod checkpoint_jobs;
 mod commit_walk;
+mod durable_appends;
 mod logouts;
 mod placement;
 mod prepares;
@@ -113,6 +132,7 @@ mod segment_roots;
 mod segment_transfers;
 mod sessions;
 mod snapshots;
+mod stale_receivers;
 mod topic_options;
 mod transfers;
 
@@ -126,7 +146,6 @@ struct CheckpointSuperblock {
     park: Cell<bool>,
 }
 
-#[allow(clippy::future_not_send)]
 impl SuperblockStore for CheckpointSuperblock {
     async fn write(&self, _payload: &[u8]) -> io::Result<()> {
         self.writes.set(self.writes.get() + 1);
@@ -140,6 +159,10 @@ impl SuperblockStore for CheckpointSuperblock {
         }
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the fake superblock stores nothing to read, so it answers at once"
+    )]
     async fn read_latest(&self) -> io::Result<SuperblockContents> {
         Ok(SuperblockContents::Empty)
     }
@@ -171,6 +194,10 @@ fn register_reply(client: u128, session: u64) -> Message<ReplyHeader> {
 #[derive(Debug, Default)]
 struct NoopBus;
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the stub accepts every send at once and never waits"
+)]
 impl MessageBus for NoopBus {
     fn track_background(&self, _handle: JoinHandle<()>) {}
     async fn send_to_client(
@@ -186,6 +213,9 @@ impl MessageBus for NoopBus {
         _data: Frozen<MESSAGE_ALIGN>,
     ) -> Result<(), SendError> {
         Ok(())
+    }
+    fn monotonic_micros(&self) -> u64 {
+        0
     }
     fn set_connection_lost_fn(&self, _f: ConnectionLostFn) {}
     fn set_replica_forward_fn(&self, _f: ReplicaForwardFn) {}
@@ -545,6 +575,40 @@ fn create_topic_request_with_options(
     message
 }
 
+/// Grant a fresh heartbeat quorum lease to a multi-voter metadata primary fixture.
+fn grant_metadata_quorum_lease<B: MessageBus>(consensus: &VsrConsensus<B>) {
+    if consensus.replica_count() <= 1 || !consensus.is_primary() {
+        return;
+    }
+    for _ in 0..16 {
+        consensus.tick_clock().advance();
+        for action in consensus.tick(consensus::PlaneKind::Metadata) {
+            if let consensus::VsrAction::SendCommit {
+                view,
+                group,
+                timestamp_monotonic,
+                ..
+            } = action
+            {
+                for peer in (0..consensus.replica_count()).filter(|&r| r != consensus.replica()) {
+                    consensus.handle_commit_reply(&iggy_binary_protocol::CommitReplyEntry::new(
+                        group,
+                        consensus.partition_incarnation(),
+                        view,
+                        timestamp_monotonic,
+                        peer,
+                        consensus.configuration_epoch(),
+                    ));
+                }
+            }
+        }
+        if consensus.has_quorum_lease() {
+            return;
+        }
+    }
+    panic!("backup heartbeat replies must establish a fresh quorum lease");
+}
+
 fn placement_metadata() -> IggyMetadata<VsrConsensus<NoopBus>, PrepareJournal, (), TestMux> {
     placement_metadata_with_bus(NoopBus)
 }
@@ -561,6 +625,7 @@ fn placement_metadata_with_bus<B: MessageBus>(
         LocalPipeline::new(),
     );
     consensus.init();
+    grant_metadata_quorum_lease(&consensus);
     let metadata = IggyMetadata::new(Some(consensus), None, None, None, TestMux::default(), None);
     for client in 1..=3 {
         metadata
@@ -579,7 +644,10 @@ struct ClientSendSpyBus {
     client_replies: RefCell<Vec<BusMessage>>,
 }
 
-#[allow(clippy::future_not_send)]
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the spy records client sends in memory and never waits"
+)]
 impl MessageBus for ClientSendSpyBus {
     fn track_background(&self, _handle: JoinHandle<()>) {}
     async fn send_to_client(
@@ -597,6 +665,9 @@ impl MessageBus for ClientSendSpyBus {
         _data: Frozen<MESSAGE_ALIGN>,
     ) -> Result<(), SendError> {
         Ok(())
+    }
+    fn monotonic_micros(&self) -> u64 {
+        0
     }
     fn set_connection_lost_fn(&self, _f: ConnectionLostFn) {}
     fn set_replica_forward_fn(&self, _f: ReplicaForwardFn) {}
@@ -709,6 +780,7 @@ fn create_topic_in_view(inner: &mut StreamsInner, view: u32) {
                 initial_view: view,
                 members: Vec::new(),
             }],
+            initial_segments_count: 1,
         },
         inner,
         IggyTimestamp::now(),
@@ -832,7 +904,6 @@ const JOB_CLIENT: u128 = 1;
 /// Replica `replica` of `replica_count` on a [`JOB_SLOTS`] journal, with a
 /// session for [`JOB_CLIENT`] and a spawner that keeps each job's task so the
 /// test can await it.
-#[allow(clippy::future_not_send)]
 async fn job_metadata(
     dir: &Path,
     replica: u8,
@@ -853,6 +924,7 @@ async fn job_metadata(
         LocalPipeline::new(),
     );
     consensus.init();
+    grant_metadata_quorum_lease(&consensus);
     let md = Rc::new(IggyMetadata::new(
         Some(consensus),
         Some(journal),
@@ -898,7 +970,6 @@ fn primary_prepare(md: &JobMetadata, op: u64) -> Message<PrepareHeader> {
     prepare
 }
 
-#[allow(clippy::future_not_send)]
 async fn ack_self(md: &JobMetadata) {
     let mut loopback = Vec::new();
     md.consensus
@@ -912,7 +983,6 @@ async fn ack_self(md: &JobMetadata) {
 }
 
 /// Replicate and commit `ops` one by one on a single-replica primary.
-#[allow(clippy::future_not_send)]
 async fn commit_on_primary(md: &JobMetadata, ops: std::ops::RangeInclusive<u64>) {
     for op in ops {
         md.on_replicate(primary_prepare(md, op)).await;
@@ -1133,7 +1203,6 @@ impl SegmentedCheckpoint {
 
     /// Installs this checkpoint on `receiver` as a state transfer of its
     /// root with `payloads`.
-    #[allow(clippy::future_not_send)]
     async fn install_on(
         &self,
         receiver: &ConsensusMetadata,
@@ -1147,6 +1216,7 @@ impl SegmentedCheckpoint {
                 ClientTable::new(CLIENTS_TABLE_MAX),
                 op,
                 op,
+                0,
             )
             .await
     }
@@ -1210,7 +1280,6 @@ impl SegmentedCheckpoint {
 
     /// Writes the superblock of [`SEGMENTED_REPLICA`] with this checkpoint
     /// pairing.
-    #[allow(clippy::future_not_send)]
     async fn pair(&self, checkpoint_op: u64, checkpoint_checksum: u128) {
         write_checkpoint_pair(
             self.root_path().parent().unwrap(),
@@ -1238,7 +1307,6 @@ impl SegmentedCheckpoint {
 
     /// Fails unless the root on disk restores `state` from the files that
     /// are left.
-    #[allow(clippy::future_not_send)]
     async fn assert_recovers(&self, state: &TestMux) {
         let recovered = recover_checkpoint(self.directory.path()).await.unwrap();
         assert_eq!(state_bytes(&recovered.mux_stm), state_bytes(state));
@@ -1247,7 +1315,6 @@ impl SegmentedCheckpoint {
 
 /// Writes the superblock of [`SEGMENTED_REPLICA`] in `metadata_dir` with
 /// this checkpoint pairing.
-#[allow(clippy::future_not_send)]
 async fn write_checkpoint_pair(metadata_dir: &Path, checkpoint_op: u64, checkpoint_checksum: u128) {
     let consensus = VsrConsensus::new(
         SEGMENTED_REPLICA.cluster,
@@ -1301,15 +1368,13 @@ fn listed_file_names(segments: &[StreamSegmentRef]) -> BTreeSet<String> {
 
 /// Writes the checkpoint of `metadata` at `op`, as the durable part of a
 /// checkpoint does before its superblock write.
-#[allow(clippy::future_not_send)]
 async fn checkpoint_at<C, J, S>(
     metadata: &IggyMetadata<C, J, S, TestMux>,
     op: u64,
 ) -> Result<u128, SnapshotError> {
     let capture = capture_at(metadata, op);
     let coordinator = metadata.coordinator.as_ref().unwrap();
-    coordinator
-        .persist_capture(capture, false)
+    Box::pin(coordinator.persist_capture(capture, false))
         .await
         .map(|(checksum, _)| checksum)
 }
@@ -1349,7 +1414,6 @@ fn snapshot_listing(segments: &[StreamSegmentRef]) -> IggySnapshot {
 
 /// A state transfer receiver in the directory of `checkpoint`, with the
 /// checkpoint reference of a boot from its root.
-#[allow(clippy::future_not_send)]
 async fn segmented_receiver(
     checkpoint: &SegmentedCheckpoint,
 ) -> IggyMetadata<VsrConsensus<NoopBus>, PrepareJournal, (), TestMux> {
@@ -1369,7 +1433,6 @@ fn state_bytes(mux: &TestMux) -> Vec<u8> {
         .unwrap()
 }
 
-#[allow(clippy::future_not_send)]
 async fn recover_checkpoint(
     data_dir: &Path,
 ) -> Result<crate::impls::recovery::RecoveredMetadata<TestMux>, RecoveryError> {
@@ -1412,7 +1475,6 @@ fn catalog_replica() -> (tempfile::TempDir, SegmentedMetadata) {
 
 /// Boots `data_dir` as the server does: recovers it, then seeds the
 /// checkpoint reference with the root that the recovery loaded.
-#[allow(clippy::future_not_send)]
 async fn boot(data_dir: &Path) -> BootedMetadata {
     let recovered = recover_checkpoint(data_dir).await.unwrap();
     let metadata = IggyMetadata::new(
@@ -1490,6 +1552,7 @@ fn commit_topic(mux: &TestMux, op: u64, stream_id: u32, name: &str) {
             consensus_group_id: CATALOG_FIRST_GROUP + op,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     commit_at(
         mux,
@@ -1551,7 +1614,6 @@ const THREE_RUNS_OP: u64 = CATALOG_OP + 3;
 /// Writes three checkpoints of `metadata`, one record a file: the catalog,
 /// then a topic in stream 0 and the removal of stream 3, then a topic in
 /// stream 1. Returns the list, which a merge reads whole.
-#[allow(clippy::future_not_send)]
 async fn checkpoint_three_runs<C, J, S>(
     metadata: &IggyMetadata<C, J, S, TestMux>,
 ) -> Vec<StreamSegmentRef> {
@@ -1590,7 +1652,6 @@ fn offering_replica() -> (tempfile::TempDir, ConsensusMetadata) {
 /// Polls `future` to its end. Returns its output and its pending polls.
 /// Synchronous I/O never suspends, so each of them is a yield.
 #[cfg(feature = "simulator")]
-#[allow(clippy::future_not_send)]
 async fn counting_yields<F: Future>(future: F) -> (F::Output, usize) {
     let mut future = std::pin::pin!(future);
     let mut yields = 0;
@@ -1633,7 +1694,6 @@ fn break_listed_file(root: &Path, segment: &StreamSegmentRef, fault: ListedFileF
 
 /// Runs a merge of `coordinator` that must end at a listed input that
 /// does not read.
-#[allow(clippy::future_not_send)]
 async fn merge_into_a_broken_input(coordinator: &SnapshotCoordinator<TestMux>) {
     let errors = DAMAGED_MERGE_INPUTS.get();
     coordinator.merge_segments(&NoopBus, MERGE_REPLICA).await;
@@ -1680,7 +1740,6 @@ fn segmented_source(checkpoint: &SegmentedCheckpoint) -> ConsensusMetadata {
 
 /// Installs `offer` on `receiver`, as the shard does once it fetched every
 /// artifact.
-#[allow(clippy::future_not_send)]
 async fn install_offer(
     receiver: &ConsensusMetadata,
     offer: &StateTransferOffer,
@@ -1696,6 +1755,7 @@ async fn install_offer(
             ClientTable::decode(table).unwrap(),
             table_entry.frontier,
             offer.commit_op,
+            0,
         )
         .await
 }
@@ -1723,7 +1783,6 @@ const FIRST_SEGMENT_ARTIFACT: usize = 2;
 const JOB_RETRY_OPS: u64 = JOB_SLOTS as u64 / CHECKPOINT_JOB_RETRY_DIVISOR;
 
 /// Await every job started so far and return how many there were.
-#[allow(clippy::future_not_send)]
 async fn await_jobs(jobs: &JobHandles) -> usize {
     let started: Vec<_> = jobs.borrow_mut().drain(..).collect();
     let count = started.len();
@@ -1779,7 +1838,6 @@ const ADOPTED_VIEW: u32 = 1;
 /// certificate for [`CERTIFIED_VIEW`] bound to op [`TRANSFER_RECEIVER_HEAD`].
 /// `coordinated` gives it a snapshot coordinator. A simulator replica has none,
 /// so its superblock pairs no checkpoint.
-#[allow(clippy::future_not_send)]
 async fn transfer_receiver(
     data_dir: &Path,
     coordinated: bool,

@@ -19,13 +19,15 @@
 //! the cluster that wrote its store before, the retired one.
 //!
 //! The store keeps three things of the partition: the manifest, which lists
-//! its long-term segments up to the floor F, and the self-describing fresh
-//! objects, whose indexes hold the batches above it. A proof row binds a
-//! batch to the offset and the timestamp it committed at, so the batches
-//! the proofs name from F on without a gap come back exactly, up to P. The
-//! batches no proof names carry only the offsets their writer expected,
-//! their claims. The ones that follow P without a gap come back at those
-//! offsets, up to the cutover Q, unless adoption is off:
+//! its long-term segments, the segments stored after that manifest, see
+//! [`take_leftover_segments`], and the self-describing fresh objects, whose
+//! indexes hold the batches above the segments. The floor F is the last
+//! offset of the segments of both kinds. A proof row binds a batch to the
+//! offset and the timestamp it committed at, so the batches the proofs name
+//! from F on without a gap come back exactly, up to P. The batches no proof
+//! names carry only the offsets their writer expected, their claims. The
+//! ones that follow P without a gap come back at those offsets, up to the
+//! cutover Q, unless adoption is off:
 //!
 //! - Of two claims on one offset, the one of the higher view wins, then
 //!   the one of the later writer life, then the later object of that life.
@@ -72,8 +74,13 @@ use crate::producer_state::{ProducerTable, StampedBatch};
 use crate::proven_batch::ProvenBatch;
 use crate::segment_chain::object_prefix;
 use crate::state_machine::{PartitionStateMachine, StateMachineSnapshot};
-use crate::state_transfer::{PartitionInstallError, PartitionTransferUnavailable, SpillError};
+use crate::state_transfer::{
+    PartitionInstallError, PartitionInstallOutcome, PartitionTransferUnavailable, SpillError,
+};
 use crate::types::PartitionsConfig;
+
+mod leftover_segments;
+pub use leftover_segments::{LeftReason, LeftSegment, PublishedSegments, take_leftover_segments};
 
 /// Bytes of the first read of each fresh object, which holds the whole
 /// index of most objects.
@@ -97,10 +104,13 @@ pub struct FreshScan {
 /// A fresh object the scan did not take, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkippedObject {
+    /// The object's id.
     pub object_id: FreshObjectId,
+    /// Why the scan did not take it.
     pub reason: SkipReason,
 }
 
+/// Why the scan did not take a fresh object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkipReason {
     /// The object starts with the magic of another format, such as the one
@@ -117,12 +127,17 @@ pub enum SkipReason {
 /// What the recovery of one partition takes and drops.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionRecovery {
+    /// What the replicas install.
     pub plan: RecoveryPlan,
     /// The batches the plan leaves out, in the order the walk met them.
     pub dropped: Vec<DroppedBatch>,
     /// The first offset two valid proofs bind to different batches, when
     /// the proven range ended there.
     pub conflict_at: Option<u64>,
+    /// As [`PublishedSegments::taken_back`].
+    pub taken_back: usize,
+    /// As [`PublishedSegments::left`].
+    pub left: Vec<LeftSegment>,
 }
 
 /// A batch of the retired cluster that the recovery does not take.
@@ -134,9 +149,11 @@ pub struct DroppedBatch {
     pub position: u64,
     /// The offsets its proof binds it to, or that its writer claimed.
     pub offsets: Range<u64>,
+    /// Why the plan leaves it out.
     pub reason: DropReason,
 }
 
+/// Why the recovery does not take a batch of the retired cluster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropReason {
     /// A proof names it, and the proven range stopped below it.
@@ -159,27 +176,53 @@ pub enum DropReason {
     InvalidProducer,
 }
 
+/// Why a recovery plan cannot be built, encoded or decoded.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RecoveryPlanError {
+    /// The manifest is of another partition than the plan.
     #[error("the manifest describes {found:?}, and the partition is {expected:?}")]
     ManifestOfAnotherPartition {
+        /// The prefix of the plan's partition.
         expected: ObjectPrefix,
+        /// The prefix the manifest names.
         found: ObjectPrefix,
     },
+    /// The manifest of the prefix lists segments that are not keyed by both
+    /// of their offsets.
     #[error("the manifest of {0:?} lists segments that are not long-term segments")]
     NotLongTermSegments(ObjectPrefix),
+    /// The plan holds this many batches, more than
+    /// `RECOVERY_PLAN_BATCHES_MAX`.
     #[error("the plan holds {0} batches, more than a plan takes")]
     TooManyBatches(usize),
+    /// The plan is this many bytes, which its fields do not fill exactly, or
+    /// the manifest it holds is this many bytes, too long for its `u32`
+    /// length field.
     #[error("the plan is {0} bytes, too short for its fields")]
     Truncated(usize),
+    /// The plan starts with this magic, which this build does not read.
     #[error("the plan starts with {0:#018x}, a version this build does not read")]
     UnsupportedVersion(u64),
+    /// The stored CRC32C of the plan differs from the one of its bytes.
     #[error("the plan's checksum is {stored:#010x}, and its bytes hash to {computed:#010x}")]
-    ChecksumMismatch { stored: u32, computed: u32 },
+    ChecksumMismatch {
+        /// The CRC32C the plan carries.
+        stored: u32,
+        /// The CRC32C of the plan's bytes.
+        computed: u32,
+    },
+    /// The manifest inside the plan does not decode.
     #[error("the plan's manifest does not decode: {0}")]
     Manifest(ManifestError),
+    /// The batch at this offset does not start where the one before it ends,
+    /// holds no message, belongs to another partition or does not decode.
     #[error("the plan's batch at offset {offset} does not continue the ones before it")]
-    Batches { offset: u64 },
+    Batches {
+        /// The base offset of the batch. For a batch that does not decode,
+        /// the base offset of the batch before it, or 0 for the first.
+        offset: u64,
+    },
+    /// The proven range ends at this offset, where no batch ends.
     #[error("the plan's proven range ends at {0}, which is not where a batch ends")]
     ProvenEnd(u64),
 }
@@ -187,9 +230,12 @@ pub enum RecoveryPlanError {
 /// What one replica installs into its empty partition: see the module docs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryPlan {
+    /// The cluster whose objects the plan recovers.
     pub retired_cluster_uid: u128,
+    /// The partition the plan is for.
     pub prefix: ObjectPrefix,
-    /// The retired cluster's last manifest of the partition.
+    /// The retired cluster's last manifest of the partition, with the
+    /// segments [`take_leftover_segments`] added to it.
     pub manifest: Option<PartitionManifest>,
     /// One past the last offset that a proof names, at a batch boundary.
     pub proven_end: u64,
@@ -198,23 +244,40 @@ pub struct RecoveryPlan {
     pub batches: Vec<PlacedBatch>,
 }
 
+/// Why a partition does not install a recovery plan.
 #[derive(Debug, thiserror::Error)]
 pub enum RecoveryInstallError {
+    /// The plan is for another partition.
     #[error("the plan is of {plan:?}, and the partition is {partition:?}")]
     OtherPartition {
+        /// The prefix the plan names.
         plan: ObjectPrefix,
+        /// The prefix of this partition.
         partition: ObjectPrefix,
     },
-    #[error("the partition does not place its batches")]
-    DoesNotPlaceBatches,
+    /// The partition keeps no long-term log.
+    #[error("the partition keeps no long-term log")]
+    KeepsNoLongTermLog,
+    /// The partition places its batches, and the plan is of a local log.
+    #[error("the partition places its batches, and the plan is of a local log")]
+    PlacesBatches,
+    /// The plan of a `geo_link` partition cannot be installed.
+    #[error("the plan of a geo_link partition cannot be installed: {0}")]
+    LinkPlan(String),
+    /// The partition holds messages or applied an operation already.
     #[error("the partition holds messages or applied an operation already")]
     NotEmpty,
+    /// The manifest's segments are no run of offsets that a long-term log
+    /// takes.
     #[error("the manifest's segments are no run of offsets a long-term log takes")]
     LongTermLog,
+    /// The partition cannot describe its empty state.
     #[error("the partition cannot describe its empty state: {0:?}")]
     Snapshot(PartitionTransferUnavailable),
+    /// The plan's placed batches could not be staged.
     #[error("the plan's placed batches could not be staged: {0:?}")]
     Stage(SpillError),
+    /// The state transfer install failed.
     #[error("the install failed: {0:?}")]
     Install(PartitionInstallError),
 }
@@ -302,10 +365,10 @@ async fn read_index<S: ObjectStore>(
 impl FreshScan {
     /// Take the index of an object of the retired cluster.
     pub fn insert(&mut self, index: FreshIndex) {
-        self.indexes.insert(index.header().object_id, index);
+        let _: Option<FreshIndex> = self.indexes.insert(index.header().object_id, index);
     }
 
-    pub fn skip(&mut self, object_id: FreshObjectId, reason: SkipReason) {
+    pub(crate) fn skip(&mut self, object_id: FreshObjectId, reason: SkipReason) {
         self.skipped.push(SkippedObject { object_id, reason });
     }
 
@@ -314,6 +377,7 @@ impl FreshScan {
         self.indexes.values()
     }
 
+    /// The objects the scan did not take, in the order of the listing.
     #[must_use]
     pub fn skipped(&self) -> &[SkippedObject] {
         &self.skipped
@@ -335,7 +399,8 @@ impl FreshScan {
     }
 }
 
-/// What the store gives back of the partition `prefix`: see the module docs.
+/// What the store gives back of the partition `prefix`, whose `published`
+/// segments [`take_leftover_segments`] found: see the module docs.
 ///
 /// # Errors
 /// [`RecoveryPlanError::ManifestOfAnotherPartition`] for a manifest of
@@ -345,10 +410,15 @@ impl FreshScan {
 pub fn plan_partition(
     retired_cluster_uid: u128,
     prefix: ObjectPrefix,
-    manifest: Option<PartitionManifest>,
+    published: PublishedSegments,
     scan: &FreshScan,
     adopt_unproven: bool,
 ) -> Result<PartitionRecovery, RecoveryPlanError> {
+    let PublishedSegments {
+        manifest,
+        taken_back,
+        left,
+    } = published;
     if let Some(manifest) = &manifest {
         if manifest.prefix != prefix {
             return Err(RecoveryPlanError::ManifestOfAnotherPartition {
@@ -402,6 +472,8 @@ pub fn plan_partition(
         },
         dropped,
         conflict_at: walk.conflict_at,
+        taken_back,
+        left,
     })
 }
 
@@ -440,7 +512,7 @@ impl ProvenRows {
         };
         for (index, row) in scan.rows_of(namespace, created_revision) {
             for proof in index.proofs_of(row) {
-                proven.named.insert((proof.object_id, proof.position));
+                let _: bool = proven.named.insert((proof.object_id, proof.position));
                 // Published offsets come back from the manifest, and a proof
                 // that reaches below the floor names no batch above it.
                 if proof.base_offset < published_end {
@@ -462,13 +534,14 @@ impl ProvenRows {
                 };
                 match proven.rows.get(&proof.base_offset) {
                     None => {
-                        proven.rows.insert(proof.base_offset, (*proof, placed));
+                        let _: Option<(FreshProofRow, PlacedBatch)> =
+                            proven.rows.insert(proof.base_offset, (*proof, placed));
                     }
                     // Every object of a primary carries the proofs it has not
                     // seen stored yet, so a proof repeats.
                     Some((known, _)) if known == proof => {}
                     Some(_) => {
-                        proven.conflicts.insert(proof.base_offset);
+                        let _: bool = proven.conflicts.insert(proof.base_offset);
                     }
                 }
             }
@@ -619,7 +692,7 @@ impl<'a> Candidates<'a> {
             if taken.overlaps(&offsets) {
                 dropped.push(claim.dropped(DropReason::LostOverlap));
             } else {
-                whole.insert(offsets.start, claim);
+                let _: Option<Candidate<'_>> = whole.insert(offsets.start, claim);
             }
             taken.add(offsets);
         }
@@ -676,11 +749,11 @@ impl Claimed {
             .map(|(other_start, other_end)| (*other_start, *other_end))
             .collect();
         for (other_start, other_end) in touching {
-            self.ranges.remove(&other_start);
+            let _: Option<u64> = self.ranges.remove(&other_start);
             start = start.min(other_start);
             end = end.max(other_end);
         }
-        self.ranges.insert(start, end);
+        let _: Option<u64> = self.ranges.insert(start, end);
     }
 }
 
@@ -714,6 +787,7 @@ fn placed_batch(
             batch_checksum: 0,
             message_count: batch.message_count,
             producer,
+            linked: None,
         },
         Placement {
             object_id: object_id.get(),
@@ -843,9 +917,9 @@ impl RecoveryPlan {
     /// # Errors
     /// See [`RecoveryPlanError`]. A plan that fails here must not be used in
     /// part.
-    pub fn decode(bytes: &[u8]) -> Result<Self, RecoveryPlanError> {
-        let truncated = || RecoveryPlanError::Truncated(bytes.len());
-        let (body, checksum) = bytes
+    pub fn decode(encoded: &[u8]) -> Result<Self, RecoveryPlanError> {
+        let truncated = || RecoveryPlanError::Truncated(encoded.len());
+        let (body, checksum) = encoded
             .split_last_chunk::<PLAN_CHECKSUM_LEN>()
             .ok_or_else(truncated)?;
         let mut fields = PlanFields(body);
@@ -903,8 +977,8 @@ impl RecoveryPlan {
         Ok(plan)
     }
 
-    /// Store the plan under its key, over any object there. The recovery
-    /// stores it before the rebuilt cluster owns the root, and builds the
+    /// Store the plan of the recovery by `successor_cluster_uid` under its
+    /// key, over any object there. The recovery stores it before the rebuilt cluster owns the root, and builds the
     /// same plan from the same store when it runs again.
     ///
     /// # Errors
@@ -914,6 +988,7 @@ impl RecoveryPlan {
         &self,
         store: &S,
         layout: &KeyLayout,
+        successor_cluster_uid: u128,
     ) -> Result<(), ObjectStoreError> {
         let bytes = self
             .encode()
@@ -926,15 +1001,16 @@ impl RecoveryPlan {
         };
         store
             .put(
-                &layout.recovery_plan_key(self.retired_cluster_uid, &self.prefix),
+                &layout.recovery_plan_key(successor_cluster_uid, &self.prefix),
                 PutBody::from_bytes(Bytes::from(bytes)),
                 &options,
             )
             .await
+            .map(drop)
     }
 
-    /// The plan of `prefix` that the recovery of `retired_cluster_uid`
-    /// stored, `None` when it stored none.
+    /// The plan of `prefix` that `successor_cluster_uid` stored in its
+    /// recovery of `retired_cluster_uid`, `None` when it stored none.
     ///
     /// # Errors
     /// Any error of the read but a missing object, and a plan that does not
@@ -943,10 +1019,10 @@ impl RecoveryPlan {
     pub async fn read<S: ObjectStore>(
         store: &S,
         layout: &KeyLayout,
-        retired_cluster_uid: u128,
+        (successor_cluster_uid, retired_cluster_uid): (u128, u128),
         prefix: &ObjectPrefix,
     ) -> Result<Option<Self>, ObjectStoreError> {
-        let key = layout.recovery_plan_key(retired_cluster_uid, prefix);
+        let key = layout.recovery_plan_key(successor_cluster_uid, prefix);
         let size = match store.head(&key).await {
             Ok(head) => head.size,
             Err(ObjectStoreError::NotFound { .. }) => return Ok(None),
@@ -1060,8 +1136,8 @@ where
                 partition: own,
             });
         }
-        if !self.places_batches() {
-            return Err(RecoveryInstallError::DoesNotPlaceBatches);
+        if !self.keeps_long_term_log() {
+            return Err(RecoveryInstallError::KeepsNoLongTermLog);
         }
         if self.offset_space.append_live
             || self.offset_space.committed_seeded
@@ -1093,7 +1169,8 @@ where
                     .map_err(RecoveryInstallError::Stage)?,
             );
         }
-        self.install_state_transfer(config, 0, staged, &offsets.encode())
+        let _: PartitionInstallOutcome = self
+            .install_state_transfer(config, 0, staged, &offsets.encode())
             .await
             .map_err(RecoveryInstallError::Install)?;
         Ok(())

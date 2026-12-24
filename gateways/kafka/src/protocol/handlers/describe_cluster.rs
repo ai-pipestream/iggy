@@ -36,14 +36,14 @@ use crate::error::Result;
 use crate::protocol::api::{
     API_KEY_DESCRIBE_CLUSTER, ApiVersionRange, BrokerAdvertise, Brokers, ConnectionState,
     ERROR_INVALID_REQUEST, ERROR_MISMATCHED_ENDPOINT_TYPE, ERROR_UNSUPPORTED_ENDPOINT_TYPE,
-    ERROR_UNSUPPORTED_VERSION, GatewayState, HandleOutcome, is_supported_version,
+    ERROR_UNSUPPORTED_VERSION, GatewayState, HandleOutcome, NO_CONTROLLER_ID, is_supported_version,
 };
 use crate::protocol::bounds_guard::validate_describe_cluster_shape;
 use crate::protocol::handlers::{
     decode_guarded, encode_message, respond_or_close, unsupported_version_response,
 };
 
-pub const RANGE: ApiVersionRange = ApiVersionRange {
+pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
     api_key: API_KEY_DESCRIBE_CLUSTER,
     min_version: 0,
     max_version: 2,
@@ -65,7 +65,7 @@ const MISMATCHED_CONTROLLER_MESSAGE: &str = concat!(
     clippy::unused_async,
     reason = "the shared handler signature, kept until a handler awaits the bridge"
 )]
-pub async fn handle(
+pub(crate) async fn handle(
     state: &GatewayState,
     connection: &ConnectionState,
     api_version: i16,
@@ -148,7 +148,9 @@ pub fn encode_response(
     let response = DescribeClusterResponse::default()
         .with_endpoint_type(ENDPOINT_TYPE_BROKER)
         .with_cluster_id(StrBytes::from_string(cluster_id.to_string()))
-        .with_controller_id(BrokerId(brokers.listed_or_own(placement.controller())))
+        .with_controller_id(BrokerId(
+            brokers.controller(placement).unwrap_or(NO_CONTROLLER_ID),
+        ))
         .with_brokers(entries);
     encode_message(&response, version, 128)
 }
@@ -234,6 +236,28 @@ mod tests {
             .collect();
         assert_eq!(listed, [(1, "gateway-1.example"), (2, "gateway.example")]);
         assert_eq!(response.controller_id, BrokerId(2));
+    }
+
+    #[test]
+    fn given_no_known_controller_when_described_should_name_none() {
+        let brokers = Brokers {
+            node_id: 2,
+            peers: vec![(1, broker())],
+        };
+        for version in RANGE.min_version..=RANGE.max_version {
+            let body = encode_response(
+                version,
+                &DescribeClusterRequest::default(),
+                &ClusterId::random(),
+                &broker(),
+                &brokers,
+                &Placement::with_owners(2, None, vec![None]),
+            )
+            .expect("encode");
+            let response = decode(version, body);
+            assert_eq!(response.error_code, 0, "v{version}");
+            assert_eq!(response.controller_id, BrokerId(-1), "v{version}");
+        }
     }
 
     #[test]

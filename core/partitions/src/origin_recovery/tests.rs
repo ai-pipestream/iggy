@@ -15,6 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for \
+              each step"
+)]
+
 use super::*;
 use futures::executor::block_on;
 use iggy_binary_protocol::placement;
@@ -25,6 +32,7 @@ use iggy_object_store::{
 
 const RETIRED: u128 = 0x0a0a;
 const OTHER: u128 = 0x0b0b;
+const SUCCESSOR: u128 = 0x0c0c;
 const NOW: u64 = 1_700_000_000_000_000;
 const EARLY: u64 = NOW;
 const LATE: u64 = NOW + 1_000_000;
@@ -56,9 +64,11 @@ fn manifest(floor: u64, max_timestamp: u64) -> PartitionManifest {
     PartitionManifest {
         prefix: prefix(),
         published_at: NOW,
+        writer: iggy_object_store::ManifestWriter::default(),
         floor: Some(floor),
         trim_point: None,
         segments_keyed_by_both_offsets: true,
+        may_hold_unpublished_whole_batches: false,
         segments: vec![ManifestSegment {
             start_offset: 0,
             end_offset: floor,
@@ -193,7 +203,7 @@ fn plan(
     scan: &FreshScan,
     adopt_unproven: bool,
 ) -> PartitionRecovery {
-    plan_partition(RETIRED, prefix(), manifest, scan, adopt_unproven).unwrap()
+    plan_partition(RETIRED, prefix(), manifest.into(), scan, adopt_unproven).unwrap()
 }
 
 /// `(base_offset, message_count)` of each batch the plan takes.
@@ -496,11 +506,23 @@ fn given_a_manifest_of_another_partition_when_planning_should_refuse_it() {
     tiered.segments_keyed_by_both_offsets = false;
 
     assert!(matches!(
-        plan_partition(RETIRED, prefix(), Some(other), &FreshScan::default(), true),
+        plan_partition(
+            RETIRED,
+            prefix(),
+            Some(other).into(),
+            &FreshScan::default(),
+            true
+        ),
         Err(RecoveryPlanError::ManifestOfAnotherPartition { .. })
     ));
     assert_eq!(
-        plan_partition(RETIRED, prefix(), Some(tiered), &FreshScan::default(), true),
+        plan_partition(
+            RETIRED,
+            prefix(),
+            Some(tiered).into(),
+            &FreshScan::default(),
+            true
+        ),
         Err(RecoveryPlanError::NotLongTermSegments(prefix()))
     );
 }
@@ -552,26 +574,24 @@ fn given_a_plan_a_reader_would_refuse_when_encoding_or_decoding_should_refuse_it
 }
 
 #[test]
-fn given_a_stored_plan_when_reading_it_back_should_find_it_under_its_prefix_alone() {
+fn given_a_stored_plan_when_reading_it_back_should_find_it_under_its_successor_and_prefix_alone() {
     let store = MemoryStore::new();
     let plan = recovered().plan;
     let mut other = prefix();
     other.partition_id += 1;
 
-    block_on(plan.store(&store, &layout())).unwrap();
+    block_on(plan.store(&store, &layout(), SUCCESSOR)).unwrap();
 
-    assert_eq!(
-        block_on(RecoveryPlan::read(&store, &layout(), RETIRED, &prefix())).unwrap(),
-        Some(plan)
-    );
-    assert_eq!(
-        block_on(RecoveryPlan::read(&store, &layout(), RETIRED, &other)).unwrap(),
-        None
-    );
-    assert_eq!(
-        block_on(RecoveryPlan::read(&store, &layout(), OTHER, &prefix())).unwrap(),
-        None
-    );
+    let read = |clusters, prefix: ObjectPrefix| {
+        block_on(RecoveryPlan::read(&store, &layout(), clusters, &prefix))
+    };
+    assert_eq!(read((SUCCESSOR, RETIRED), prefix()).unwrap(), Some(plan));
+    assert_eq!(read((SUCCESSOR, RETIRED), other).unwrap(), None);
+    assert_eq!(read((OTHER, RETIRED), prefix()).unwrap(), None);
+    assert!(matches!(
+        read((SUCCESSOR, OTHER), prefix()),
+        Err(ObjectStoreError::Malformed(_))
+    ));
 }
 
 fn put(store: &MemoryStore, key: &str, bytes: Bytes) {

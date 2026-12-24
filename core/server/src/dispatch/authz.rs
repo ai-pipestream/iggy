@@ -30,10 +30,10 @@ use std::rc::Rc;
 use consensus::MetadataHandle;
 use consensus::client_table::SessionAttachment;
 use iggy_binary_protocol::codes::{
-    DESCRIBE_OPTIONS_CODE, GET_CLUSTER_METADATA_CODE, GET_CONSUMER_GROUP_CODE,
-    GET_CONSUMER_GROUPS_CODE, GET_PARTITIONS_CODE, GET_PERSONAL_ACCESS_TOKENS_CODE, GET_STATS_CODE,
-    GET_STREAM_CODE, GET_STREAMS_CODE, GET_TOPIC_CODE, GET_TOPICS_CODE, GET_USER_CODE,
-    GET_USERS_CODE,
+    DESCRIBE_OPTIONS_CODE, GET_CLUSTER_IDENTITY_CODE, GET_CLUSTER_METADATA_CODE,
+    GET_CONSUMER_GROUP_CODE, GET_CONSUMER_GROUPS_CODE, GET_GEO_POSITIONS_CODE, GET_PARTITIONS_CODE,
+    GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SHADOW_PARTITION_CODE, GET_STATS_CODE, GET_STREAM_CODE,
+    GET_STREAMS_CODE, GET_TOPIC_CODE, GET_TOPICS_CODE, GET_USER_CODE, GET_USERS_CODE,
 };
 use iggy_binary_protocol::requests::consumer_groups::{
     GetConsumerGroupRequest, GetConsumerGroupsRequest,
@@ -50,7 +50,9 @@ use metadata::impls::metadata::StreamsFrontend;
 use metadata::permissioner::Permissioner;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
+use shard::PartitionReadReply;
 
+use crate::dispatch::import::ReadEffect;
 use crate::shell::{ShellBus, ShellShard};
 
 /// Run a read's `rule` only while the connection's session is still attached.
@@ -74,10 +76,12 @@ pub(in crate::dispatch) fn authorize_attached(
 /// acting user, returning the deny status code or `None` to proceed. The
 /// namespace already resolved, so the entity exists; a `None` user id (which
 /// the bound-session gate should preclude) fails closed with `Unauthenticated`
-/// rather than allow an unattributed write.
+/// rather than allow an unattributed write. `body` is the request's, which
+/// names the consumer of an offset op.
 pub(in crate::dispatch) fn authorize_partition_op<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     operation: Operation,
+    body: &[u8],
     user_id: Option<u32>,
     stream_id: usize,
     topic_id: usize,
@@ -92,72 +96,18 @@ where
     let Some(user_id) = user_id else {
         return Some(IggyError::Unauthenticated.as_code());
     };
-    let decision =
-        shard
-            .plane
-            .metadata()
-            .mux_stm
-            .users()
-            .authorize(|permissioner| match operation {
-                Operation::SendMessages => {
-                    permissioner.append_messages(user_id, stream_id, topic_id)
-                }
-                Operation::StoreConsumerOffset => {
-                    permissioner.store_consumer_offset(user_id, stream_id, topic_id)
-                }
-                Operation::DeleteConsumerOffset => {
-                    permissioner.delete_consumer_offset(user_id, stream_id, topic_id)
-                }
-                // The caller only routes the three partition ops above here. The
-                // rest are listed exhaustively (no `_`) so a newly added op
-                // forces a gate decision at compile time instead of silently
-                // slipping through ungated.
-                Operation::Reserved
-                | Operation::Register
-                | Operation::NonReplicated
-                | Operation::Logout
-                | Operation::CreateTopicWithAssignments
-                | Operation::CreatePartitionsWithAssignments
-                | Operation::RemoveConsumerGroupMember
-                | Operation::CompleteConsumerGroupRevocation
-                | Operation::TruncatePartition
-                | Operation::FinalizeSession
-                | Operation::RetireSession
-                | Operation::CompleteLifecycle
-                | Operation::RewrapStreamKeys
-                | Operation::ShadowTopic
-                | Operation::ManageClusterResolved
-                | Operation::BindClusterNode
-                | Operation::TransitionPartitionHistory
-                | Operation::InstallConsumerGroupOwner
-                | Operation::RetireConsumerGroupOwners
-                | Operation::StateMachineCommand
-                | Operation::CreateStream
-                | Operation::UpdateStreamResolved
-                | Operation::DeleteStream
-                | Operation::CreateTopic
-                | Operation::UpdateTopicResolved
-                | Operation::DeleteTopic
-                | Operation::CreatePartitions
-                | Operation::DeletePartitions
-                | Operation::DeleteSegments
-                | Operation::CreateConsumerGroup
-                | Operation::DeleteConsumerGroup
-                | Operation::CreateUser
-                | Operation::UpdateUserResolved
-                | Operation::UpdateResource
-                | Operation::DeleteUser
-                | Operation::ChangePassword
-                | Operation::UpdatePermissions
-                | Operation::CreatePersonalAccessToken
-                | Operation::DeletePersonalAccessToken
-                | Operation::JoinConsumerGroup
-                | Operation::RetireGeoOrigin
-                | Operation::ManageCluster
-                | Operation::LeaveConsumerGroup
-                | Operation::RollSegment => Ok(()),
-            });
-    decision.err().map(|error| error.as_code())
+    let metadata = shard.plane.metadata();
+    shard::authorize_partition_operation(
+        metadata.mux_stm.streams(),
+        metadata.mux_stm.users(),
+        operation,
+        body,
+        user_id,
+        stream_id,
+        topic_id,
+    )
+    .err()
+    .map(|error| error.as_code())
 }
 
 /// Run an unscoped non-replicated-read rule for the acting user. A `None` user
@@ -193,6 +143,7 @@ pub(in crate::dispatch) fn authorize_partition_read<B, MJ, S, SB>(
     stream_id: &WireIdentifier,
     topic_id: &WireIdentifier,
     user_id: Option<u32>,
+    effect: ReadEffect,
     rule: impl FnOnce(&Permissioner, u32, usize, usize) -> Result<(), IggyError>,
 ) -> Option<u32>
 where
@@ -205,12 +156,11 @@ where
     let Some(user_id) = user_id else {
         return Some(IggyError::Unauthenticated.as_code());
     };
-    let (stream_id, topic_id) = shard
-        .plane
-        .metadata()
-        .mux_stm
-        .streams()
-        .resolve_topic_ids(stream_id, topic_id)?;
+    let streams = shard.plane.metadata().mux_stm.streams();
+    let (stream_id, topic_id) = match effect.topic(streams, user_id, stream_id, topic_id) {
+        Ok(resolved) => resolved?,
+        Err(error) => return Some(error.as_code()),
+    };
     shard
         .plane
         .metadata()
@@ -219,6 +169,31 @@ where
         .authorize(|permissioner| rule(permissioner, user_id, stream_id, topic_id))
         .err()
         .map(|error| error.as_code())
+}
+
+/// Whether the owner read preceding a post-read authorization check may have
+/// advanced consumer progress (auto-commit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServedReadEffect {
+    ReadOnly,
+    MayAutoCommit,
+}
+
+impl ServedReadEffect {
+    /// The effect of a poll that its owner answered with `reply`. Only a poll
+    /// that returns messages commits an offset, and a lost reply can hide one.
+    pub fn for_poll_reply(auto_commit: bool, reply: Option<&PartitionReadReply>) -> Self {
+        let may_commit = match reply {
+            None => true,
+            Some(PartitionReadReply::Poll { fragments, .. }) => !fragments.is_empty(),
+            Some(_) => false,
+        };
+        if auto_commit && may_commit {
+            Self::MayAutoCommit
+        } else {
+            Self::ReadOnly
+        }
+    }
 }
 
 /// Authorize a partition read again after its owner answered, before the
@@ -233,6 +208,7 @@ pub(in crate::dispatch) fn authorize_served_partition_read<B, MJ, S, SB>(
     attachment: Option<&SessionAttachment>,
     namespace: IggyNamespace,
     incarnation: u64,
+    effect: ServedReadEffect,
     rule: impl FnOnce(&Permissioner, u32, usize, usize) -> Result<(), IggyError>,
 ) -> Result<(), IggyError>
 where
@@ -242,7 +218,7 @@ where
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    authorize_served_topic_read(shard, attachment, namespace, rule)?;
+    authorize_served_topic_read(shard, attachment, namespace, effect, rule)?;
     authorize_served_incarnation(shard, namespace, incarnation)
 }
 
@@ -253,6 +229,7 @@ pub(in crate::dispatch) fn authorize_served_topic_read<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     attachment: Option<&SessionAttachment>,
     namespace: IggyNamespace,
+    effect: ServedReadEffect,
     rule: impl FnOnce(&Permissioner, u32, usize, usize) -> Result<(), IggyError>,
 ) -> Result<(), IggyError>
 where
@@ -262,6 +239,17 @@ where
     S: 'static,
     SB: SuperblockStore + 'static,
 {
+    if !shard
+        .plane
+        .metadata()
+        .applied_frontier()
+        .partition_requests_allowed(shard.bus.monotonic_now())
+    {
+        return Err(match effect {
+            ServedReadEffect::ReadOnly => IggyError::TransientNotAccepted,
+            ServedReadEffect::MayAutoCommit => IggyError::TransientNotCommitted,
+        });
+    }
     authorize_attached(attachment, shard.bus.realtime_micros(), || {
         authorize_uid(
             shard,
@@ -347,6 +335,10 @@ where
         // transport with an `Unauthenticated` Reply before it reaches the
         // builder, so this arm only ever fires if that gate is bypassed.
         GET_CLUSTER_METADATA_CODE => user_id.map(|_| ()).ok_or(IggyError::Unauthenticated),
+        // Names and an id that every object in this cluster's store already
+        // carries, so a login is the whole gate. A peer cluster dials with
+        // an account that holds no global permission.
+        GET_CLUSTER_IDENTITY_CODE => user_id.map(|_| ()).ok_or(IggyError::Unauthenticated),
         // Both lists return only the entries the caller may read (see their
         // builders), so authentication is the whole gate.
         GET_STREAMS_CODE => user_id.map(|_| ()).ok_or(IggyError::Unauthenticated),
@@ -380,6 +372,13 @@ where
             |request| (&request.stream_id, &request.topic_id),
             Permissioner::get_consumer_group,
         ),
+        // The builder resolves the log that the request names to the topic
+        // that holds it here, and checks `get_consumer_offset` on that topic,
+        // so a login is the gate.
+        GET_GEO_POSITIONS_CODE => user_id.map(|_| ()).ok_or(IggyError::Unauthenticated),
+        // The handler finds the shadow topic that the request names and
+        // checks `poll_messages` on it, so a login is the gate.
+        GET_SHADOW_PARTITION_CODE => user_id.map(|_| ()).ok_or(IggyError::Unauthenticated),
         GET_CONSUMER_GROUPS_CODE => gate_topic_scoped::<GetConsumerGroupsRequest, _, _, _, _>(
             shard,
             user_id,
@@ -509,17 +508,29 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dispatch::test_support::{FIRST_BOOT, SpyBus, TestShard, test_shard};
+    use crate::dispatch::test_support::{
+        FIRST_BOOT, LINK_GROUP, LINKED_TOPIC, PLAIN_TOPIC, STREAM_READER, SpyBus, TOPIC_MANAGER,
+        TestShard, create_link_group_topics, test_shard,
+    };
     use iggy_binary_protocol::COMMAND_TABLE;
     use iggy_binary_protocol::codes::{
-        BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, CREATE_STREAM_CODE, FETCH_MESSAGES_CODE,
-        GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CLUSTER_MEMBERS_CODE, GET_CLUSTER_OPERATION_CODE,
-        GET_CONSUMER_OFFSET_CODE, GET_ME_CODE, GET_METADATA_CHANGES_CODE, GET_PARTITION_ROUTE_CODE,
-        GET_SNAPSHOT_FILE_CODE, LOGIN_REGISTER_CODE, LOGIN_REGISTER_WITH_PAT_CODE, LOGIN_USER_CODE,
-        LOGIN_WITH_PERSONAL_ACCESS_TOKEN_CODE, LOGOUT_USER_CODE, PING_CODE, POLL_MESSAGES_CODE,
-        POLL_MESSAGES_DEFERRED_CODE, SYNC_CONSUMER_GROUP_CODE,
+        ATTEST_MIGRATION_CODE, BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, CREATE_STREAM_CODE,
+        FETCH_MESSAGES_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CLUSTER_MEMBERS_CODE,
+        GET_CLUSTER_OPERATION_CODE, GET_CONSUMER_OFFSET_CODE, GET_IPC_KEY_CODE, GET_ME_CODE,
+        GET_METADATA_CHANGES_CODE, GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE,
+        GET_SNAPSHOT_FILE_CODE, IMPORT_PARTITION_CODE, LOGIN_REGISTER_CODE,
+        LOGIN_REGISTER_WITH_PAT_CODE, LOGIN_USER_CODE, LOGIN_WITH_PERSONAL_ACCESS_TOKEN_CODE,
+        LOGOUT_USER_CODE, PING_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
+        SYNC_CONSUMER_GROUP_CODE,
     };
+    use iggy_binary_protocol::primitives::partition_history::PartitionContext;
+    use iggy_binary_protocol::requests::consumer_offsets::{
+        DeleteConsumerOffsetRequest, StoreConsumerOffsetRequest,
+    };
+    use iggy_binary_protocol::{AckLevel, WireConsumer, WireEncode};
     use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
+    use partitions::{Fragment, PollFragments};
+    use server_common::iobuf::Owned;
 
     /// A code no `COMMAND_TABLE` entry claims.
     const UNKNOWN_CODE: u32 = 9999;
@@ -571,7 +582,9 @@ mod tests {
             (GET_STATS_CODE, unauthenticated, allow),
             (GET_SNAPSHOT_FILE_CODE, invalid_command, invalid_command),
             (GET_CLUSTER_METADATA_CODE, unauthenticated, allow),
+            (GET_CLUSTER_IDENTITY_CODE, unauthenticated, allow),
             (GET_ME_CODE, invalid_command, invalid_command),
+            (GET_IPC_KEY_CODE, invalid_command, invalid_command),
             (GET_CLIENT_CODE, invalid_command, invalid_command),
             (GET_CLIENTS_CODE, invalid_command, invalid_command),
             (GET_USER_CODE, allow, allow),
@@ -588,6 +601,11 @@ mod tests {
             (POLL_MESSAGES_CODE, invalid_command, invalid_command),
             (BIND_SESSION_CODE, invalid_command, invalid_command),
             (GET_PARTITION_ROUTE_CODE, invalid_command, invalid_command),
+            (
+                GET_PARTITION_EPOCH_ROUTE_CODE,
+                invalid_command,
+                invalid_command,
+            ),
             (
                 POLL_MESSAGES_DEFERRED_CODE,
                 invalid_command,
@@ -617,7 +635,57 @@ mod tests {
             (GET_METADATA_CHANGES_CODE, invalid_command, invalid_command),
             (GET_CLUSTER_MEMBERS_CODE, invalid_command, invalid_command),
             (GET_CLUSTER_OPERATION_CODE, invalid_command, invalid_command),
+            (ATTEST_MIGRATION_CODE, invalid_command, invalid_command),
+            (IMPORT_PARTITION_CODE, invalid_command, invalid_command),
+            (GET_GEO_POSITIONS_CODE, unauthenticated, allow),
+            (GET_SHADOW_PARTITION_CODE, unauthenticated, allow),
         ]
+    }
+
+    /// Only a poll that returned messages commits an offset. A lost reply can
+    /// hide one, and every other reply shows that nothing was committed.
+    #[test]
+    fn given_each_poll_reply_when_classifying_should_report_a_commit_only_after_messages() {
+        let poll = |fragments: PollFragments| PartitionReadReply::Poll {
+            context: PartitionContext::default(),
+            fragments,
+            empty_permit: None,
+            current_offset: 0,
+            encryptor: None,
+            next_offset: None,
+        };
+        let batch = Fragment::whole(Owned::<4096>::copy_from_slice(&[0]).into());
+        for (reply, expected) in [
+            (None, ServedReadEffect::MayAutoCommit),
+            (
+                Some(poll(PollFragments::from_iter([batch]))),
+                ServedReadEffect::MayAutoCommit,
+            ),
+            (
+                Some(poll(PollFragments::default())),
+                ServedReadEffect::ReadOnly,
+            ),
+            (
+                Some(PartitionReadReply::NotFound),
+                ServedReadEffect::ReadOnly,
+            ),
+            (
+                Some(PartitionReadReply::Rejected(
+                    IggyError::TransientNotAccepted,
+                )),
+                ServedReadEffect::ReadOnly,
+            ),
+        ] {
+            assert!(
+                ServedReadEffect::for_poll_reply(true, reply.as_ref()) == expected,
+                "{reply:?}"
+            );
+            assert!(
+                ServedReadEffect::for_poll_reply(false, reply.as_ref())
+                    == ServedReadEffect::ReadOnly,
+                "without auto-commit: {reply:?}"
+            );
+        }
     }
 
     /// Every non-replicated table entry has a named decision above. A new
@@ -683,6 +751,151 @@ mod tests {
         assert_eq!(
             gate(&shard, CREATE_STREAM_CODE, Some(DEFAULT_ROOT_USER_ID)),
             feature_unavailable
+        );
+    }
+
+    fn offset_body(operation: Operation, topic_id: u32, consumer: WireConsumer) -> bytes::Bytes {
+        let (stream_id, topic_id) = (
+            WireIdentifier::numeric(0),
+            WireIdentifier::numeric(topic_id),
+        );
+        if operation == Operation::StoreConsumerOffset {
+            StoreConsumerOffsetRequest {
+                consumer,
+                stream_id,
+                topic_id,
+                partition_id: Some(0),
+                offset: 1,
+                ack: AckLevel::Quorum,
+            }
+            .to_bytes()
+        } else {
+            DeleteConsumerOffsetRequest {
+                consumer,
+                stream_id,
+                topic_id,
+                partition_id: Some(0),
+                ack: AckLevel::Quorum,
+            }
+            .to_bytes()
+        }
+    }
+
+    #[test]
+    fn given_a_link_group_of_a_geo_link_topic_when_a_user_without_update_topic_writes_its_offset_should_deny()
+     {
+        let shard = gate_shard();
+        create_link_group_topics(&shard.plane.metadata().mux_stm);
+        let link_group = || WireIdentifier::named(LINK_GROUP).unwrap();
+        let unauthorized = Verdict::Deny(IggyError::Unauthorized.as_code());
+        for operation in [
+            Operation::StoreConsumerOffset,
+            Operation::DeleteConsumerOffset,
+        ] {
+            for (user_id, topic_id, consumer, verdict, reason) in [
+                (
+                    STREAM_READER,
+                    LINKED_TOPIC,
+                    WireConsumer::external_group(link_group()),
+                    unauthorized,
+                    "external offset by name",
+                ),
+                (
+                    STREAM_READER,
+                    LINKED_TOPIC,
+                    WireConsumer::external_group(WireIdentifier::numeric(0)),
+                    unauthorized,
+                    "external offset by id",
+                ),
+                (
+                    STREAM_READER,
+                    LINKED_TOPIC,
+                    WireConsumer::consumer_group(link_group()),
+                    unauthorized,
+                    "group offset",
+                ),
+                (
+                    STREAM_READER,
+                    LINKED_TOPIC,
+                    WireConsumer::external_group(WireIdentifier::numeric(1)),
+                    Verdict::Allow,
+                    "a normal group",
+                ),
+                (
+                    STREAM_READER,
+                    LINKED_TOPIC,
+                    WireConsumer::consumer(link_group()),
+                    Verdict::Allow,
+                    "a consumer, not a group",
+                ),
+                (
+                    STREAM_READER,
+                    PLAIN_TOPIC,
+                    WireConsumer::external_group(link_group()),
+                    Verdict::Allow,
+                    "not a geo_link topic",
+                ),
+                (
+                    TOPIC_MANAGER,
+                    LINKED_TOPIC,
+                    WireConsumer::external_group(link_group()),
+                    Verdict::Allow,
+                    "the user may update the topic",
+                ),
+            ] {
+                let body = offset_body(operation, topic_id, consumer);
+                let verdict_of = authorize_partition_op(
+                    &shard,
+                    operation,
+                    &body,
+                    Some(user_id),
+                    0,
+                    topic_id as usize,
+                )
+                .map_or(Verdict::Allow, Verdict::Deny);
+                assert_eq!(verdict_of, verdict, "{operation:?}: {reason}");
+            }
+        }
+    }
+
+    #[test]
+    fn given_expired_partition_freshness_when_authorizing_served_topic_read_should_refuse() {
+        let now = std::time::Instant::now();
+        let frontier = std::sync::Arc::new(
+            metadata::AppliedFrontier::default()
+                .with_partition_freshness(now, std::time::Duration::from_secs(5)),
+        );
+        // Leave freshness uncredited (expired) on a multi-replica node.
+        assert!(!frontier.partition_requests_allowed(now));
+        let bus = crate::dispatch::test_support::SpyBus::default();
+        let shard = std::rc::Rc::new(crate::dispatch::test_support::test_shard_with_frontier(
+            &bus, 0, 3, 1, frontier,
+        ));
+        let namespace = crate::dispatch::test_support::create_one_partition(&shard);
+        let attachment = crate::dispatch::test_support::attach_root_session(&shard, 1, 1);
+
+        let read_only = authorize_served_topic_read(
+            &shard,
+            Some(&attachment),
+            namespace,
+            ServedReadEffect::ReadOnly,
+            Permissioner::get_consumer_offset,
+        );
+        assert!(
+            matches!(read_only, Err(IggyError::TransientNotAccepted)),
+            "read-only served topic read must fail closed with TransientNotAccepted once freshness expires, got {read_only:?}"
+        );
+
+        let auto_commit = authorize_served_topic_read(
+            &shard,
+            Some(&attachment),
+            namespace,
+            ServedReadEffect::MayAutoCommit,
+            Permissioner::poll_messages,
+        );
+        assert!(
+            matches!(auto_commit, Err(IggyError::TransientNotCommitted)),
+            "served topic read that may have auto-committed must fail closed with TransientNotCommitted once freshness expires, got {auto_commit:?}"
         );
     }
 }

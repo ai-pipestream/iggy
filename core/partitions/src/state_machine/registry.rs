@@ -15,12 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use iggy_binary_protocol::PrepareHeader;
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
 
 use super::codec::MachineCommand;
 use super::snapshot::{SNAPSHOT_BYTES_MAX, SnapshotWriter, StateMachineSnapshot};
+use crate::migration_seal::{self, MIGRATION_SEAL_MACHINE, MigrationSeal};
+use crate::release_activation::{self, RELEASE_ACTIVATION_MACHINE, ReleaseActivation};
 
 /// Identifies one kind of command. Each kind has exactly one owning machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -46,6 +49,7 @@ impl fmt::Display for MachineId {
 /// What a machine did with a committed command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Applied {
+    /// The machine took the command and its state reflects it.
     Changed,
     /// The machine refused the command. It commits as a no-op, so a refusal
     /// never stops a replica.
@@ -64,6 +68,8 @@ pub enum Applied {
 /// through [`StateMachines::machine`]: the reply to a command only says that
 /// it committed.
 pub trait PartitionStateMachine: Any {
+    /// The id that names this machine in snapshots and lookups. Unique per
+    /// partition and the same on every replica.
     fn id(&self) -> MachineId;
 
     /// The command kinds this machine owns. Read once, at registration.
@@ -81,6 +87,11 @@ pub trait PartitionStateMachine: Any {
     /// [`Self::snapshot_into`] may write, see there.
     fn apply(&mut self, op: u64, command: MachineCommand<'_>) -> Applied;
 
+    /// Apply a committed command with its prepare header so a machine can retain the barrier checksum.
+    fn apply_prepared(&mut self, header: &PrepareHeader, command: MachineCommand<'_>) -> Applied {
+        self.apply(header.op, command)
+    }
+
     /// Append the machine's whole state, restorable by [`Self::restore`], to
     /// `out`.
     ///
@@ -90,6 +101,13 @@ pub trait PartitionStateMachine: Any {
     /// the same commands, every replica stops on the same op. Bound the state
     /// in [`Self::apply`] instead.
     fn snapshot_into(&self, out: &mut Vec<u8>);
+
+    /// Number of bytes written by this machine to a snapshot.
+    fn snapshot_size(&self) -> usize {
+        let mut bytes = Vec::new();
+        self.snapshot_into(&mut bytes);
+        bytes.len()
+    }
 
     /// Whether the machine holds state a command produced. One that does not
     /// writes no part into a snapshot, so a partition whose machines hold no
@@ -110,6 +128,7 @@ pub trait PartitionStateMachine: Any {
 /// Why a machine refused a snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MachineRestoreError {
+    /// What is wrong with the bytes, for the log.
     pub reason: &'static str,
 }
 
@@ -152,8 +171,11 @@ impl StateMachines {
     ///
     /// # Errors
     /// Returns an error when the id or one of the command kinds is taken, the
-    /// machine lists a kind twice, or the registry already restored or
-    /// applied an op.
+    /// machine lists a kind twice, the registry already restored or applied an
+    /// op, or the initial snapshot exceeds [`SNAPSHOT_BYTES_MAX`] after
+    /// reserving 79 bytes for the migration seal entry (plus 42 bytes for an
+    /// inherited release floor when release activation is also registered)
+    /// ([`RegistrationError::SnapshotTooLarge`]).
     pub fn register(
         &mut self,
         machine: Box<dyn PartitionStateMachine>,
@@ -185,18 +207,57 @@ impl StateMachines {
                 });
             }
         }
+        let registers_seal = (machine.as_ref() as &dyn Any).is::<MigrationSeal>();
+        let registers_release = (machine.as_ref() as &dyn Any).is::<ReleaseActivation>();
+        let has_seal = registers_seal
+            || self
+                .machine::<MigrationSeal>(MIGRATION_SEAL_MACHINE)
+                .is_some();
+        let has_release = registers_release
+            || self
+                .machine::<ReleaseActivation>(RELEASE_ACTIVATION_MACHINE)
+                .is_some();
+        if has_seal && (registers_seal || registers_release || machine.holds_state()) {
+            let mut length = self.snapshot_size_with_seal();
+            if registers_seal {
+                length = length
+                    .saturating_add(super::snapshot::MACHINE_FIXED)
+                    .saturating_add(migration_seal::STATE_BYTES);
+            } else if machine.holds_state() {
+                length = length
+                    .saturating_add(super::snapshot::MACHINE_FIXED)
+                    .saturating_add(machine.snapshot_size());
+            }
+            if has_release {
+                let release_holds_state = if registers_release {
+                    machine.holds_state()
+                } else {
+                    self.machine::<ReleaseActivation>(RELEASE_ACTIVATION_MACHINE)
+                        .is_some_and(PartitionStateMachine::holds_state)
+                };
+                if !release_holds_state {
+                    length = length
+                        .saturating_add(super::snapshot::MACHINE_FIXED)
+                        .saturating_add(release_activation::INITIALIZED_BYTES);
+                }
+            }
+            if length > SNAPSHOT_BYTES_MAX {
+                return Err(RegistrationError::SnapshotTooLarge { length });
+            }
+        }
         for owner in self.owners.values_mut() {
             if *owner >= position {
                 *owner += 1;
             }
         }
         for kind in kinds {
-            self.owners.insert(*kind, position);
+            let _: Option<usize> = self.owners.insert(*kind, position);
         }
         self.machines.insert(position, machine);
         Ok(())
     }
 
+    /// Whether no machine is registered.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.machines.is_empty()
@@ -209,6 +270,7 @@ impl StateMachines {
         self.machines.iter().any(|machine| machine.holds_state())
     }
 
+    /// Whether a registered machine owns commands of `kind`.
     #[must_use]
     pub fn owns(&self, kind: CommandKind) -> bool {
         self.owners.contains_key(&kind)
@@ -223,6 +285,18 @@ impl StateMachines {
             .ok()?;
         let machine: &dyn Any = self.machines[index].as_ref();
         machine.downcast_ref()
+    }
+
+    pub(crate) fn machine_mut<T: PartitionStateMachine>(
+        &mut self,
+        id: MachineId,
+    ) -> Option<&mut T> {
+        let index = self
+            .machines
+            .binary_search_by_key(&id, |registered| registered.id())
+            .ok()?;
+        let machine: &mut dyn Any = self.machines[index].as_mut();
+        machine.downcast_mut()
     }
 
     /// The op through which every committed command applied.
@@ -243,10 +317,30 @@ impl StateMachines {
     /// Returns an error when `op` does not follow the last applied op or no
     /// machine owns the kind. Neither can happen on a replica that admitted
     /// the command: both mean its history is broken.
+    #[cfg(test)]
     pub(crate) fn apply(
         &mut self,
         op: u64,
         command: MachineCommand<'_>,
+    ) -> Result<Applied, StateMachineError> {
+        self.apply_at(op, command.kind, |owner| owner.apply(op, command))
+    }
+
+    pub(crate) fn apply_prepared(
+        &mut self,
+        header: &PrepareHeader,
+        command: MachineCommand<'_>,
+    ) -> Result<Applied, StateMachineError> {
+        self.apply_at(header.op, command.kind, |owner| {
+            owner.apply_prepared(header, command)
+        })
+    }
+
+    fn apply_at(
+        &mut self,
+        op: u64,
+        kind: CommandKind,
+        apply: impl FnOnce(&mut dyn PartitionStateMachine) -> Applied,
     ) -> Result<Applied, StateMachineError> {
         if op <= self.applied_op {
             return Err(StateMachineError::Reapplied {
@@ -256,12 +350,9 @@ impl StateMachines {
         }
         let owner = *self
             .owners
-            .get(&command.kind)
-            .ok_or(StateMachineError::UnownedCommand {
-                op,
-                kind: command.kind,
-            })?;
-        let applied = self.machines[owner].apply(op, command);
+            .get(&kind)
+            .ok_or(StateMachineError::UnownedCommand { op, kind })?;
+        let applied = apply(&mut *self.machines[owner]);
         self.applied_op = op;
         Ok(applied)
     }
@@ -281,6 +372,28 @@ impl StateMachines {
         Ok(snapshot)
     }
 
+    pub(crate) fn snapshot_size_with_seal(&self) -> usize {
+        let size = self.snapshot_size();
+        if self
+            .machine::<MigrationSeal>(MIGRATION_SEAL_MACHINE)
+            .is_some_and(|seal| !seal.holds_state())
+        {
+            size + super::snapshot::MACHINE_FIXED + migration_seal::STATE_BYTES
+        } else {
+            size
+        }
+    }
+
+    pub(crate) fn snapshot_size(&self) -> usize {
+        super::snapshot::FIXED
+            + self
+                .machines
+                .iter()
+                .filter(|machine| machine.holds_state())
+                .map(|machine| super::snapshot::MACHINE_FIXED + machine.snapshot_size())
+                .sum::<usize>()
+    }
+
     /// [`Self::snapshot_at`] without the size bound, for state that never
     /// leaves memory.
     pub(crate) fn capture(&self, op: u64) -> StateMachineSnapshot {
@@ -289,7 +402,9 @@ impl StateMachines {
         for machine in self.machines.iter().filter(|machine| machine.holds_state()) {
             writer.machine(machine.id(), |out| machine.snapshot_into(out));
         }
-        writer.finish()
+        let snapshot = writer.finish();
+        debug_assert_eq!(snapshot.encoded_size(), self.snapshot_size());
+        snapshot
     }
 
     /// Whether every machine `snapshot` names is registered. A registered
@@ -350,18 +465,35 @@ impl StateMachines {
     }
 }
 
+/// Why a machine was not registered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegistrationError {
+    /// The initial state leaves no room for a migration unseal or inherited
+    /// release floor.
+    SnapshotTooLarge {
+        /// Checkpoint bytes including reserved builtin state.
+        length: usize,
+    },
+    /// A machine with the same id is already registered.
     DuplicateMachine(MachineId),
+    /// Another machine already owns one of the kinds.
     DuplicateOwner {
+        /// The kind that is owned twice.
         kind: CommandKind,
+        /// The machine that owns it already.
         owner: MachineId,
     },
+    /// The machine lists one kind more than once.
     DuplicateKind {
+        /// The machine being registered.
         machine: MachineId,
+        /// The kind it lists twice.
         kind: CommandKind,
     },
+    /// The partition already restored or applied an op, so a new machine
+    /// would miss commands that other replicas applied.
     AfterApply {
+        /// The op the registry is at.
         applied_op: u64,
     },
 }
@@ -369,6 +501,10 @@ pub enum RegistrationError {
 impl fmt::Display for RegistrationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::SnapshotTooLarge { length } => write!(
+                f,
+                "reserving space for the migration seal and inherited release floor requires {length} checkpoint bytes, exceeding {SNAPSHOT_BYTES_MAX}"
+            ),
             Self::DuplicateMachine(id) => write!(f, "state machine {id} is already registered"),
             Self::DuplicateOwner { kind, owner } => write!(
                 f,
@@ -389,28 +525,46 @@ impl fmt::Display for RegistrationError {
 
 impl std::error::Error for RegistrationError {}
 
+/// Why the machines did not apply a command, cut a snapshot or restore one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StateMachineError {
+    /// The command's op is not above the last applied one.
     Reapplied {
+        /// The op of the command.
         op: u64,
+        /// The op through which the machines applied.
         applied_op: u64,
     },
+    /// No registered machine owns the command's kind.
     UnownedCommand {
+        /// The op of the command.
         op: u64,
+        /// The kind of the command.
         kind: CommandKind,
     },
+    /// The snapshot holds the state of a machine that is not registered.
     UnregisteredMachine {
+        /// The machine the snapshot names.
         id: MachineId,
     },
+    /// The snapshot was cut at another op than the checkpoint or install
+    /// that carries it.
     SnapshotOp {
+        /// The op of the checkpoint or install.
         expected: u64,
+        /// The op the snapshot was cut at.
         found: u64,
     },
+    /// The snapshot is above [`SNAPSHOT_BYTES_MAX`].
     SnapshotTooLarge {
+        /// Length of the snapshot in bytes.
         length: usize,
     },
+    /// A machine refused its part of the snapshot.
     Restore {
+        /// The machine that refused.
         id: MachineId,
+        /// Why it refused.
         source: MachineRestoreError,
     },
 }
@@ -446,6 +600,10 @@ impl fmt::Display for StateMachineError {
 impl std::error::Error for StateMachineError {}
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code stops at the first broken assumption"
+)]
 pub mod tests {
     use super::*;
 

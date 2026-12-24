@@ -17,9 +17,10 @@
 
 use super::{
     IggyMetadata, PartitionPlacementView, PartitionPrimaryTransfer, StreamsFrontend,
-    pending_headers, resolve_acting_user_id, validate_partitions_limit,
+    resolve_acting_user_id, validate_partitions_limit,
 };
 use crate::impls::placement::PlacementCounts;
+use crate::placement_plan::PlacementContext;
 use crate::stm::StateMachine;
 use crate::stm::authz::{PartitionsCreate, admits_partitions_create};
 use crate::stm::user::CreatePersonalAccessTokenRequest;
@@ -27,13 +28,14 @@ use consensus::{
     Pipeline, PipelineEntry, Sequencer, VsrConsensus, is_caught_up_primary,
     verify_prepare_integrity,
 };
+use iggy_binary_protocol::primitives::cluster::{CLUSTER_NODE_SLOTS, WireReachability};
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::requests::partitions::CreatePartitionsRequest as WireCreatePartitionsRequest;
 use iggy_binary_protocol::requests::topics::CreateTopicRequest as WireCreateTopicRequest;
 use iggy_binary_protocol::{
     Operation, PrepareHeader, RoutedRequestHeader, WireDecode, WireIdentifier,
 };
-use iggy_common::{IggyError, TopicCreateOptions};
+use iggy_common::{GeoTopicAdmission, IggyError};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
@@ -41,7 +43,23 @@ use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use std::collections::BTreeMap;
 use std::mem::size_of;
+use std::ops::ControlFlow;
+use std::time::Instant;
 use tracing::warn;
+
+impl<C, J, S, M, SB> IggyMetadata<C, J, S, M, SB> {
+    /// Place partitions only on the readiness that a coordinator reports, and
+    /// on no node before its first report. The shard that holds this plane
+    /// runs that coordinator. A plane without one counts every node as ready.
+    #[must_use]
+    pub fn with_readiness_coordinator(mut self) -> Self {
+        // An empty report marks no node ready, so its view does not matter.
+        self.placement
+            .get_mut()
+            .observe_replicas(0, &[], 0, 0, None);
+        self
+    }
+}
 
 impl<B, P, J, S, M, SB> IggyMetadata<VsrConsensus<B, P>, J, S, M, SB>
 where
@@ -57,6 +75,18 @@ where
             Error = iggy_common::IggyError,
         >,
 {
+    pub(super) fn check_pending_placement_changes(&self) -> Result<(), IggyError> {
+        let consensus = self
+            .consensus
+            .as_ref()
+            .ok_or(IggyError::TransientNotAccepted)?;
+        if has_pending(consensus, changes_placement)? {
+            Err(IggyError::TransientNotAccepted)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Merge locally published normal views without treating missing reports as
     /// failures. Incarnation checks keep deleted namespaces from transferring load.
     pub fn observe_partition_views(&self, reports: &[PartitionPlacementView]) {
@@ -65,13 +95,26 @@ where
             .observe(self.mux_stm.streams(), reports);
     }
 
-    /// Initial placement uses readiness only within the metadata view that observed it.
-    /// An empty slice clears the evidence when the coordinator loses authority.
-    pub fn observe_replica_readiness(&self, eligible: &[bool]) {
+    /// Initial placement uses readiness only within the metadata view that observed it,
+    /// and only until `eligible_until`, when the oldest answer that makes a peer
+    /// ready may be too old to count. A full receiver can follow. An unconfirmed
+    /// peer ranks below ready followers but ahead of an unreachable peer when the
+    /// factor demands it.
+    pub fn observe_replica_readiness(
+        &self,
+        eligible: &[bool],
+        followers: u32,
+        unconfirmed: u32,
+        eligible_until: Option<Instant>,
+    ) {
         if let Some(consensus) = self.consensus.as_ref() {
-            self.placement
-                .borrow_mut()
-                .observe_replicas(consensus.view(), eligible);
+            self.placement.borrow_mut().observe_replicas(
+                consensus.view(),
+                eligible,
+                followers,
+                unconfirmed,
+                eligible_until,
+            );
         }
     }
 
@@ -84,7 +127,7 @@ where
             self.consensus
                 .as_ref()
                 .filter(|_| cluster_ready)
-                .map(VsrConsensus::view),
+                .map(|consensus| (consensus.view(), self.mux_stm.streams().cluster_revision())),
         );
     }
 
@@ -92,9 +135,21 @@ where
     /// every member is ready, and it was reached in the current metadata view.
     #[must_use]
     pub fn tiered_storage_cluster_ready(&self) -> bool {
-        self.consensus
-            .as_ref()
-            .is_some_and(|consensus| self.tiered_storage_ready_view.get() == Some(consensus.view()))
+        self.consensus.as_ref().is_some_and(|consensus| {
+            self.tiered_storage_ready_view.get()
+                == Some((consensus.view(), self.mux_stm.streams().cluster_revision()))
+        })
+    }
+
+    /// What this node knows of its cluster for the create of a geo topic:
+    /// whether every member can tier topics in the current metadata view,
+    /// and whether the cluster has an origin.
+    #[must_use]
+    pub fn geo_topic_admission(&self) -> GeoTopicAdmission {
+        GeoTopicAdmission {
+            cluster_ready: self.tiered_storage_cluster_ready(),
+            has_origin: self.geo_origin_configured.get(),
+        }
     }
 
     /// Suggest one count-balancing move only after normal failover has settled.
@@ -131,7 +186,6 @@ where
 
     /// Reconstruct at most one missing reservation per metadata tick. Admission
     /// stays synchronous and refuses creates until every canonical summary exists.
-    #[allow(clippy::future_not_send)]
     pub async fn refresh_placement(&self) {
         let (Some(consensus), Some(journal)) = (self.consensus.as_ref(), self.journal.as_ref())
         else {
@@ -190,6 +244,11 @@ where
     /// committed state, and an op in flight can create the target, grant the
     /// permission or free the name before the create applies, so while any op
     /// is in flight such a create is refused as transient instead.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only the two creates of `Operation` add partitions, and every other operation \
+                  of the protocol passes"
+    )]
     pub(super) fn admit_partitions(
         &self,
         message: &Message<RoutedRequestHeader>,
@@ -324,6 +383,59 @@ where
         Ok(())
     }
 
+    /// Combine observations of each node, its reachability and its readiness
+    /// with the current placement counts. Only a failed probe can waive a
+    /// leaving node's release, even if it cannot accept a primary.
+    #[must_use]
+    pub fn placement_context(
+        &self,
+        peers: impl IntoIterator<Item = (u8, WireReachability, bool)>,
+        sustained_unreachable: u32,
+        report_cutoff: Option<std::time::Instant>,
+    ) -> Option<PlacementContext> {
+        let consensus = self.consensus.as_ref()?;
+        let mut available = 0;
+        let mut reachable = 0;
+        let mut unreachable = 0;
+        for (node, reachability, ready) in peers {
+            let bit = 1_u32.checked_shl(u32::from(node)).unwrap_or(0);
+            match reachability {
+                WireReachability::Reachable => {
+                    reachable |= bit;
+                    if ready {
+                        available |= bit;
+                    }
+                }
+                WireReachability::Unreachable => unreachable |= bit,
+                WireReachability::Unknown => {}
+            }
+        }
+        let streams = self.mux_stm.streams();
+        let mut placement = self.placement.borrow_mut();
+        streams.read(|inner| {
+            let counts = placement.counts_for_placement(inner, consensus.replica_count());
+            let mut primaries = [0; CLUSTER_NODE_SLOTS as usize];
+            for (slot, count) in primaries.iter_mut().zip(&counts.primaries) {
+                *slot = u32::try_from(*count).unwrap_or(u32::MAX);
+            }
+            Some(PlacementContext {
+                available,
+                reachable,
+                unreachable,
+                sustained_unreachable: sustained_unreachable & unreachable,
+                racks: placement.placement_racks(inner),
+                primaries,
+                metadata_primary: Some(consensus.primary_node(consensus.view())),
+                revisions: (inner.revision, inner.cluster.revision),
+                report_cutoff,
+            })
+        })
+    }
+
+    #[expect(
+        clippy::unwrap_used,
+        reason = "`pending_placement_headers` refuses a shard without consensus before this unwrap"
+    )]
     pub(super) fn placement_counts(&self) -> Result<PlacementCounts, IggyError> {
         let headers = self.pending_placement_headers()?;
         let consensus = self.consensus.as_ref().unwrap();
@@ -334,6 +446,12 @@ where
             placement.add_reservation(&header, &mut counts)?;
         }
         Ok(counts)
+    }
+
+    fn placement_racks(&self) -> Vec<Option<u32>> {
+        self.mux_stm
+            .streams()
+            .read(|inner| self.placement.borrow().placement_racks(inner))
     }
 
     /// The assignments of `partitions_count` new partitions: a consensus
@@ -347,15 +465,25 @@ where
         replication_factor: Option<u8>,
     ) -> Result<Vec<CreatedPartitionAssignment>, IggyError> {
         let mut counts = self.placement_counts()?;
+        let racks = self.placement_racks();
+        let now = self
+            .consensus
+            .as_ref()
+            .ok_or(IggyError::TransientNotAccepted)?
+            .message_bus()
+            .monotonic_now();
         self.allocator
             .allocate_many(partitions_count as usize)
             .into_iter()
             .enumerate()
             .map(|(offset, consensus_group_id)| {
-                let (members, initial_view) =
-                    self.placement
-                        .borrow()
-                        .select(&mut counts, view, replication_factor)?;
+                let (members, initial_view) = self.placement.borrow().select_with_racks(
+                    &mut counts,
+                    view,
+                    replication_factor,
+                    &racks,
+                    now,
+                )?;
                 Ok(CreatedPartitionAssignment {
                     partition_id: u32::try_from(offset).map_err(|_| IggyError::InvalidCommand)?,
                     consensus_group_id,
@@ -380,22 +508,70 @@ where
             let stream = inner.resolve_stream_id(stream_id)?;
             let topic = inner.resolve_topic_id(stream, topic_id)?;
             let topic = inner.items.get(stream)?.topics.get(topic)?;
-            Some(TopicCreateOptions::from_resource_options(&topic.options).replication_factor)
+            let factor = topic.effective_replication_factor(inner.cluster.static_roster_size());
+            Some((factor, inner.cluster.draining_nodes()))
         });
-        let Some(factor) = committed else {
+        let Some((factor, draining)) = committed else {
+            // The topic is not committed. A create of it, or a rename, shadow
+            // restore or other lifecycle intent that could resolve to it, is
+            // about to give it a factor, so refuse transiently until the
+            // pipeline drains and the create reads a settled target.
             let creating_topic = self
                 .pending_placement_headers()?
                 .iter()
                 .any(|header| header.operation == Operation::CreateTopicWithAssignments);
-            return if creating_topic {
+            return if creating_topic || self.pending_topic_lifecycle()? {
                 Err(IggyError::TransientNotAccepted)
             } else {
                 Ok(None)
             };
         };
+        // A delete or recreate of the topic waiting in the pipeline is about to
+        // change the factor just read, so placing against it would commit
+        // partitions with a factor the topic no longer has. Refuse transiently
+        // until the pipeline settles.
+        if self.pending_topic_lifecycle()? {
+            return Err(IggyError::TransientNotAccepted);
+        }
+        if factor.is_none() && draining != 0 {
+            let nodes = self
+                .static_roster
+                .get()
+                .or_else(|| self.consensus.as_ref().map(VsrConsensus::replica_count))
+                .ok_or(IggyError::TransientNotAccepted)?;
+            if draining.trailing_zeros() < u32::from(nodes) {
+                return Err(IggyError::ClusterOperationActive);
+            }
+        }
         factor
             .map(|factor| u8::try_from(factor).map_err(|_| IggyError::InvalidReplicationFactor))
             .transpose()
+    }
+
+    /// Whether the prepare pipeline holds an operation that deletes a topic,
+    /// renames a topic or stream, or restores a shadow, so a committed
+    /// replication factor a create reads, or the resolution of the create's
+    /// own target, may be about to change. A `CreateTopic` cannot overwrite a
+    /// committed topic, so it is not one of these: the absent-topic branch
+    /// guards against a create of the target on its own. Refuses transiently
+    /// on a pipeline gap, as [`pending_headers`] does.
+    fn pending_topic_lifecycle(&self) -> Result<bool, IggyError> {
+        let consensus = self
+            .consensus
+            .as_ref()
+            .ok_or(IggyError::TransientNotAccepted)?;
+        let headers = pending_headers(consensus, |header| {
+            matches!(
+                header.operation,
+                Operation::DeleteTopic
+                    | Operation::DeleteStream
+                    | Operation::CompleteLifecycle
+                    | Operation::UpdateTopicResolved
+                    | Operation::UpdateStreamResolved
+                    | Operation::ShadowTopic
+            )
+        })?;
+        Ok(!headers.is_empty())
     }
 
     /// Partitions the creates in the prepare pipeline add when they commit.
@@ -419,13 +595,115 @@ where
         self.placement.borrow_mut().prune(|op, checksum| {
             op > consensus.commit_min() && consensus.pipeline_holds_entry(op, checksum)
         });
-        pending_headers(consensus, |header| {
-            matches!(
-                header.operation,
-                Operation::CreateTopicWithAssignments
-                    | Operation::CreatePartitionsWithAssignments
-                    | Operation::ShadowTopic
-            )
-        })
+        let headers = pending_headers(consensus, |header| {
+            changes_membership(header)
+                || matches!(
+                    header.operation,
+                    Operation::CreateTopicWithAssignments
+                        | Operation::CreatePartitionsWithAssignments
+                        | Operation::ShadowTopic
+                )
+        })?;
+        // An imported topic reserves partitions under ManageClusterResolved. Other
+        // cluster changes still block placement until the roster is committed.
+        if headers
+            .iter()
+            .any(|header| changes_membership(header) && !self.placement.borrow().contains(header))
+        {
+            return Err(IggyError::TransientNotAccepted);
+        }
+        Ok(headers)
     }
+}
+
+/// Whether `header` can change the members of the cluster, or which nodes store
+/// a copy.
+pub(super) const fn changes_placement(header: &PrepareHeader) -> bool {
+    changes_membership(header)
+        || matches!(
+            header.operation,
+            Operation::CreateTopicWithAssignments
+                | Operation::CreatePartitionsWithAssignments
+                | Operation::ShadowTopic
+                | Operation::CompleteLifecycle
+                | Operation::DeleteStream
+                | Operation::DeleteTopic
+                | Operation::DeletePartitions
+        )
+}
+
+const fn changes_membership(header: &PrepareHeader) -> bool {
+    matches!(
+        header.operation,
+        Operation::ManageClusterResolved
+            | Operation::BindClusterNode
+            | Operation::ReportClusterTransition
+    )
+}
+
+/// Headers that `keep` selects among the ops prepared after `commit_min`,
+/// oldest first. Refuses while one of those ops is missing from the pipeline:
+/// it could be a create that the caller has to count.
+pub(super) fn pending_headers<B, P>(
+    consensus: &VsrConsensus<B, P>,
+    keep: impl Fn(&PrepareHeader) -> bool,
+) -> Result<Vec<PrepareHeader>, IggyError>
+where
+    B: MessageBus,
+    P: Pipeline<Entry = PipelineEntry>,
+{
+    let mut headers = Vec::new();
+    visit_pending(consensus, |header| {
+        if keep(header) {
+            headers.push(*header);
+        }
+        ControlFlow::Continue(())
+    })
+    .map(|_| headers)
+}
+
+/// Whether an op prepared after `commit_min` matches. Refuses while an op that
+/// could match is missing from the pipeline.
+pub(super) fn has_pending<B, P>(
+    consensus: &VsrConsensus<B, P>,
+    matches: impl Fn(&PrepareHeader) -> bool,
+) -> Result<bool, IggyError>
+where
+    B: MessageBus,
+    P: Pipeline<Entry = PipelineEntry>,
+{
+    visit_pending(consensus, |header| {
+        if matches(header) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .map(|visited| visited.is_break())
+}
+
+fn visit_pending<B, P>(
+    consensus: &VsrConsensus<B, P>,
+    mut visit: impl FnMut(&PrepareHeader) -> ControlFlow<()>,
+) -> Result<ControlFlow<()>, IggyError>
+where
+    B: MessageBus,
+    P: Pipeline<Entry = PipelineEntry>,
+{
+    consensus.with_pipeline(|pipeline| {
+        let committed = consensus.commit_min();
+        let sequence = consensus.sequencer().current_sequence();
+        if sequence < committed || sequence - committed > pipeline.prepare_queue_max() as u64 {
+            return Err(IggyError::TransientNotAccepted);
+        }
+        for op in committed.saturating_add(1)..=sequence {
+            let entry = pipeline
+                .entry_by_op(op)
+                .ok_or(IggyError::TransientNotAccepted)?;
+            if visit(&entry.header).is_break() {
+                return Ok(ControlFlow::Break(()));
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    })
 }

@@ -22,6 +22,17 @@
 //! `handle_request` builds a fresh coordinator per call and no two requests would ever see the
 //! same group. Time is paused, so every rebalance and eviction deadline is reached by advancing
 //! it rather than by sleeping.
+#![expect(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::let_underscore_untyped,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::unwrap_used,
+    unused_results,
+    reason = "test code stops at the first broken assumption, discards the results that it does \
+              not assert on and reuses names from one step to the next"
+)]
 
 #[path = "common/codec.rs"]
 mod codec;
@@ -566,6 +577,86 @@ async fn given_a_leader_assignment_when_syncing_should_deliver_each_member_its_o
     assert_eq!(follower_sync.assignment.as_ref(), follower_blob);
     assert_ne!(leader_sync.assignment, follower_sync.assignment);
     assert_eq!(leader_sync.protocol_name.as_deref(), Some("range"));
+}
+
+/// The leader's sync answers every member of its generation, as in Kafka. A rebalance that opens
+/// before a parked member runs again does not take that back. The member learns of it from its next
+/// heartbeat.
+#[tokio::test(start_paused = true)]
+async fn given_a_leader_that_synced_when_a_rebalance_opens_first_should_deliver_the_parked_blob() {
+    #[derive(Debug)]
+    enum Opener {
+        Join,
+        Leave,
+        SessionEnd,
+    }
+    for opener in [Opener::Join, Opener::Leave, Opener::SessionEnd] {
+        let state = test_state(immediate_config());
+        let [leader, follower, third] = three_member_group(&state).await;
+        let parked = {
+            let state = Arc::clone(&state);
+            let follower = follower.clone();
+            tokio::spawn(async move {
+                sync(
+                    &state,
+                    SYNC_VERSION,
+                    &SyncGroupParams {
+                        group_id: GROUP,
+                        generation_id: 2,
+                        member_id: &follower,
+                        ..SyncGroupParams::default()
+                    },
+                )
+                .await
+            })
+        };
+        // Half a session, so the third member's ends before those that the leader's sync restarts.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let follower_blob: &[u8] = b"partitions-2-3";
+        let leader_sync = sync(
+            &state,
+            SYNC_VERSION,
+            &SyncGroupParams {
+                group_id: GROUP,
+                generation_id: 2,
+                member_id: &leader,
+                assignments: &[(follower.as_str(), follower_blob)],
+                ..SyncGroupParams::default()
+            },
+        )
+        .await;
+        assert_eq!(leader_sync.error, ERROR_NONE);
+
+        // The parked task does not run before this one yields, and each opener acts before that.
+        match opener {
+            Opener::Join => {
+                let protocols: &[(&str, &[u8])] = &[("range", b"sub")];
+                let newcomer = claim_member_id(&state, b"sub").await;
+                let joining = timeout(
+                    PROMPT,
+                    join(&state, JOIN_VERSION, &join_params(&newcomer, protocols)),
+                )
+                .await;
+                assert!(joining.is_err(), "the new member waits for the others");
+            }
+            Opener::Leave => {
+                leave(&state, LEAVE_VERSION, &[(third.as_str(), None)]).await;
+            }
+            Opener::SessionEnd => advance(Duration::from_secs(6)).await,
+        }
+
+        let synced = timeout(PROMPT, parked)
+            .await
+            .expect("the leader's sync must release the parked sync")
+            .expect("parked SyncGroup task");
+        assert_eq!(synced.error, ERROR_NONE, "{opener:?}");
+        assert_eq!(synced.assignment.as_ref(), follower_blob, "{opener:?}");
+        assert_eq!(
+            heartbeat(&state, 2, &follower).await,
+            ERROR_REBALANCE_IN_PROGRESS,
+            "{opener:?}"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1384,6 +1475,47 @@ async fn given_an_oversized_subscription_when_joining_should_return_invalid_requ
     let response = join(&state, 3, &join_params("", protocols)).await;
 
     assert_eq!(response.error, ERROR_INVALID_REQUEST);
+}
+
+/// The member cap applies to each assignment of the leader's `SyncGroup` on its own, whatever the
+/// subscription was. An assignment one byte over the cap gets `INVALID_REQUEST` (42) and leaves
+/// the group waiting for the leader. An assignment at the cap is kept and handed back.
+#[tokio::test(start_paused = true)]
+async fn given_an_assignment_over_the_member_cap_when_syncing_should_return_invalid_request() {
+    const CAP: usize = 64;
+    let state = test_state(GroupCoordinatorConfig {
+        max_member_blob_bytes: CAP,
+        ..immediate_config()
+    });
+    let leader = claim_member_id(&state, b"sub").await;
+    let protocols: &[(&str, &[u8])] = &[("range", b"sub")];
+    let joined = join(&state, JOIN_VERSION, &join_params(&leader, protocols)).await;
+    assert_eq!(joined.error, ERROR_NONE);
+    let sync_with = |assignment: &'static [u8]| {
+        let state = Arc::clone(&state);
+        let leader = leader.clone();
+        async move {
+            sync(
+                &state,
+                SYNC_VERSION,
+                &SyncGroupParams {
+                    group_id: GROUP,
+                    generation_id: joined.generation_id,
+                    member_id: &leader,
+                    assignments: &[(leader.as_str(), assignment)],
+                    ..SyncGroupParams::default()
+                },
+            )
+            .await
+        }
+    };
+
+    let over = sync_with(&[0; CAP + 1]).await;
+    let at_the_cap = sync_with(&[1; CAP]).await;
+
+    assert_eq!(over.error, ERROR_INVALID_REQUEST);
+    assert_eq!(at_the_cap.error, ERROR_NONE);
+    assert_eq!(at_the_cap.assignment.as_ref(), [1; CAP]);
 }
 
 // ── FindCoordinator ─────────────────────────────────────────────────────────

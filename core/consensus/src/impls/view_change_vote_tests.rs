@@ -18,6 +18,11 @@
 //! A replica that stops hearing its primary votes to replace it, and leaves
 //! its view only once a view-change quorum votes with it.
 
+#![expect(
+    clippy::let_underscore_untyped,
+    reason = "test code discards the results that it does not assert on"
+)]
+
 use super::*;
 use crate::test_bus::{NoopBus, advance_and_tick, make_commit, make_start_view_change};
 use crate::vsr_timeout::TimeoutKind;
@@ -341,11 +346,13 @@ fn given_a_held_vote_when_the_heartbeat_timer_fires_should_send_nothing_until_re
     let consensus = replica(BACKUP);
 
     let mut held = hold_vote_until_due(&consensus);
+    let deadline = consensus.tick_clock().now();
     held.extend(held_tick(&consensus));
 
     assert!(held.is_empty(), "{held:?}");
     assert!(!consensus.votes_to_leave_view());
     assert!(consensus.heartbeat_timed_out());
+    assert_eq!(consensus.expired_heartbeat_tick(), Some(deadline));
     assert_eq!(
         (consensus.status(), consensus.view()),
         (Status::Normal, VIEW)
@@ -355,6 +362,7 @@ fn given_a_held_vote_when_the_heartbeat_timer_fires_should_send_nothing_until_re
 
     assert!(votes_for(&released, NEXT_VIEW), "{released:?}");
     assert!(!consensus.heartbeat_timed_out());
+    assert_eq!(consensus.expired_heartbeat_tick(), None);
 }
 
 #[test]

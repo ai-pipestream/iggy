@@ -28,7 +28,7 @@ async fn given_a_reference_that_lists_segments_when_a_state_transfer_writes_its_
     assert_eq!(checkpoint.segment_ids_on_disk(), checkpoint.segment_ids());
 
     receiver
-        .install_state_transfer(&snapshot, Vec::new(), table, INSTALLED, INSTALLED)
+        .install_state_transfer(&snapshot, Vec::new(), table, INSTALLED, INSTALLED, 0)
         .await
         .unwrap();
 
@@ -58,6 +58,7 @@ async fn given_a_reference_that_lists_segments_when_a_state_transfer_keeps_the_d
             table,
             SEGMENTED_CHECKPOINT_OP,
             SEGMENTED_CHECKPOINT_OP,
+            0,
         )
         .await
         .unwrap();
@@ -349,7 +350,6 @@ const RENAMED_OP: u64 = CATALOG_OP + 1;
 /// A caught-up primary whose last root write failed after its rename. The
 /// root on disk is at [`RENAMED_OP`], and the record stays at
 /// [`CATALOG_OP`].
-#[allow(clippy::future_not_send)]
 async fn source_with_a_renamed_root() -> (tempfile::TempDir, ConsensusMetadata) {
     let (directory, source) = offering_replica();
     commit_catalog(&source.mux_stm);
@@ -375,7 +375,7 @@ async fn source_with_a_renamed_root() -> (tempfile::TempDir, ConsensusMetadata) 
 #[compio::test]
 async fn given_a_root_write_that_failed_after_its_rename_when_offering_should_ship_the_root_on_disk_with_the_files_that_it_lists()
  {
-    let (_directory, source) = source_with_a_renamed_root().await;
+    let (_directory, source) = Box::pin(source_with_a_renamed_root()).await;
     let coordinator = source.coordinator.as_ref().unwrap();
     let root = coordinator.snapshot_path();
     let recorded = coordinator.checkpoint_segments.borrow().clone();
@@ -422,7 +422,7 @@ async fn given_a_root_write_that_failed_after_its_rename_when_offering_should_sh
 #[compio::test]
 async fn given_a_holder_of_the_checkpoint_lock_that_starts_during_the_root_read_when_offering_a_root_that_is_not_the_recorded_one_should_refuse_as_replaced()
  {
-    let (_directory, source) = source_with_a_renamed_root().await;
+    let (_directory, source) = Box::pin(source_with_a_renamed_root()).await;
     let mut offer = Box::pin(source.state_transfer_offer());
     assert!(
         futures::poll!(&mut offer).is_pending(),
@@ -561,7 +561,6 @@ const OFFER_TOO_LARGE: &str = "a state transfer offer holds more bytes than a re
 /// What `source` offers once its reference lists one made-up file for each
 /// of `payload_lens`, under the root that it records. No such file is on
 /// disk.
-#[allow(clippy::future_not_send)]
 async fn offer_of_listed_payloads(
     source: &ConsensusMetadata,
     payload_lens: &[u64],
@@ -1117,6 +1116,7 @@ async fn given_segment_payloads_that_are_not_the_listed_ones_when_installing_sho
                 ClientTable::new(CLIENTS_TABLE_MAX),
                 INSTALLED,
                 INSTALLED,
+                0,
             )
             .await;
 

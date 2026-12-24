@@ -36,7 +36,9 @@ pub type TopicPartition = (String, i32);
 /// What a checkpoint rewrites of one group: its state, or its offsets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckpointUnit {
+    /// The state of the group with this id.
     Group(String),
+    /// The offsets of the group with this id.
     Offsets(String),
 }
 
@@ -76,6 +78,38 @@ impl GroupOffsets {
     }
 }
 
+/// The offsets of a group that the expiry deletes, see [`PartitionState::expired`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpiredOffsets {
+    /// Every offset of the group, also those that only Iggy holds.
+    Group,
+    /// Those that the log marks as deleted, which Iggy can still hold. The log holds no commit of
+    /// the group, and Iggy can hold more offsets of it from before the log. Nothing tells the age
+    /// of those, so they stay.
+    Marked(Vec<TopicPartition>),
+}
+
+impl ExpiredOffsets {
+    /// The records that delete these offsets of `group_id` in the log.
+    #[must_use]
+    pub fn deletions(&self, group_id: &str) -> Vec<Body> {
+        match self {
+            Self::Group => vec![Body::GroupOffsetsDeleted {
+                group_id: group_id.to_owned(),
+            }],
+            Self::Marked(partitions) => partitions
+                .iter()
+                .map(|(topic, partition)| Body::Offset {
+                    group_id: group_id.to_owned(),
+                    topic: topic.clone(),
+                    partition: *partition,
+                    committed: None,
+                })
+                .collect(),
+        }
+    }
+}
+
 /// What one record did to the state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Applied {
@@ -84,7 +118,12 @@ pub enum Applied {
     /// A newer claim came before it, so it does not count.
     Void,
     /// The record is a winning claim: `node_id` owns the partition from here on.
-    Claimed { claim: u64, node_id: u16 },
+    Claimed {
+        /// The claim number of the record.
+        claim: u64,
+        /// The node id of the gateway that made the claim.
+        node_id: u16,
+    },
 }
 
 /// The state of one coordinator log partition after the records read so far.
@@ -102,8 +141,8 @@ pub struct PartitionState {
     pub checkpointed_at: Option<u64>,
     /// Valid records since that checkpoint completed.
     pub since_checkpoint: u64,
-    pub groups: HashMap<String, GroupSnapshot>,
-    pub offsets: HashMap<String, GroupOffsets>,
+    pub(crate) groups: HashMap<String, GroupSnapshot>,
+    pub(crate) offsets: HashMap<String, GroupOffsets>,
 }
 
 impl Default for PartitionState {
@@ -130,7 +169,7 @@ impl PartitionState {
     /// Applies `record`, read at `offset` of the partition, which Iggy stored at `stored_at`
     /// microseconds since the Unix epoch.
     pub fn apply(&mut self, offset: u64, stored_at: u64, record: Record) -> Applied {
-        self.checkpointed_at.get_or_insert(stored_at);
+        let _: &mut u64 = self.checkpointed_at.get_or_insert(stored_at);
         let highest = self.highest;
         if let Body::Claim { node_id } = record.body {
             if record.claim <= highest {
@@ -170,7 +209,7 @@ impl PartitionState {
             }
             Body::Group { group_id, snapshot } => match snapshot {
                 Some(snapshot) => {
-                    self.groups.insert(group_id, snapshot);
+                    let _: Option<GroupSnapshot> = self.groups.insert(group_id, snapshot);
                 }
                 None => {
                     if self.groups.remove(&group_id).is_some()
@@ -186,14 +225,15 @@ impl PartitionState {
                 partition,
                 committed,
             } => {
-                self.offsets
+                let _: Option<Option<CommittedOffset>> = self
+                    .offsets
                     .entry(group_id)
                     .or_default()
                     .entries
                     .insert((topic, partition), committed);
             }
             Body::GroupOffsetsDeleted { group_id } => {
-                self.offsets.insert(
+                let _: Option<GroupOffsets> = self.offsets.insert(
                     group_id,
                     GroupOffsets {
                         complete: true,
@@ -213,7 +253,7 @@ impl PartitionState {
                     .retain(|_, offsets| offsets.complete || !offsets.entries.is_empty());
             }
             Body::GroupOffsetsExpired { group_id } => {
-                self.offsets.remove(&group_id);
+                let _: Option<GroupOffsets> = self.offsets.remove(&group_id);
             }
             Body::GroupOffsetsComplete { group_id } => {
                 self.offsets.entry(group_id).or_default().complete = true;
@@ -333,7 +373,7 @@ impl PartitionState {
                     .map(|committed| committed.topic_incarnation)
                 {
                     Some(Some(incarnation)) => {
-                        held.known.insert(incarnation);
+                        let _: bool = held.known.insert(incarnation);
                     }
                     Some(None) => held.unknown = true,
                     None => {}
@@ -343,33 +383,46 @@ impl PartitionState {
         logged
     }
 
-    /// The groups whose offsets expired at `now_ms`. See [`Self::is_expired`].
+    /// The groups whose offsets expired at `now_ms`. See [`Self::expired`].
     #[must_use]
     pub fn expired_groups(&self, retention_ms: i64, now_ms: i64) -> Vec<String> {
         self.offsets
             .keys()
-            .filter(|group_id| self.is_expired(group_id, retention_ms, now_ms))
+            .filter(|group_id| self.expired(group_id, retention_ms, now_ms).is_some())
             .cloned()
             .collect()
     }
 
-    /// Whether the offsets of `group_id` expired at `now_ms`: the log holds offsets of it, no
-    /// stored state, so no members here, and no commit in the last `retention_ms`, nor a loss of
-    /// its last member ([`GroupOffsets::emptied_at`]). A group with no commit, which holds only
-    /// deletions, expires at once: Iggy deleted those offsets too.
+    /// The offsets of `group_id` that expired at `now_ms`: the log holds offsets of it, no stored
+    /// state, so no members here, and no commit in the last `retention_ms`, nor a loss of its last
+    /// member ([`GroupOffsets::emptied_at`]). A group with no commit, which holds only deletions,
+    /// expires at once.
     #[must_use]
-    pub fn is_expired(&self, group_id: &str, retention_ms: i64, now_ms: i64) -> bool {
-        let Some(offsets) = self.offsets.get(group_id) else {
-            return false;
-        };
-        !self.groups.contains_key(group_id)
-            && offsets
-                .entries
-                .values()
-                .flatten()
-                .map(|committed| committed.commit_timestamp_ms)
-                .max()
-                .is_none_or(|last| now_ms.saturating_sub(last) >= retention_ms)
+    pub fn expired(
+        &self,
+        group_id: &str,
+        retention_ms: i64,
+        now_ms: i64,
+    ) -> Option<ExpiredOffsets> {
+        let offsets = self.offsets.get(group_id)?;
+        if self.groups.contains_key(group_id) {
+            return None;
+        }
+        let last = offsets
+            .entries
+            .values()
+            .flatten()
+            .map(|committed| committed.commit_timestamp_ms)
+            .max();
+        match last {
+            Some(last) => {
+                (now_ms.saturating_sub(last) >= retention_ms).then_some(ExpiredOffsets::Group)
+            }
+            None if offsets.complete => Some(ExpiredOffsets::Group),
+            None => Some(ExpiredOffsets::Marked(
+                offsets.entries.keys().cloned().collect(),
+            )),
+        }
     }
 
     /// The records a checkpoint writes, without building them.
@@ -426,7 +479,7 @@ impl PartitionState {
                         group_id: group_id.clone(),
                         snapshot: Some(snapshot.clone()),
                     };
-                    write(body, None);
+                    let _: bool = write(body, None);
                 }
                 return;
             }
@@ -501,6 +554,10 @@ fn millis_of(micros: u64) -> i64 {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use bytes::Bytes;
 
@@ -993,6 +1050,13 @@ mod tests {
         let mut expired = state.expired_groups(500, 1_000);
         expired.sort();
         assert_eq!(expired, ["deleted", "old"]);
+        for group in expired {
+            assert_eq!(
+                state.expired(&group, 500, 1_000),
+                Some(ExpiredOffsets::Group),
+                "{group}"
+            );
+        }
 
         let expiry = Body::GroupOffsetsExpired {
             group_id: "deleted".to_string(),
@@ -1004,28 +1068,57 @@ mod tests {
         );
     }
 
+    /// `OffsetDelete` can take one offset of a group that committed the others before the log. The
+    /// log does not know those, so the expiry must not delete the whole group in Iggy.
+    #[test]
+    fn given_a_group_with_only_deleted_offsets_should_expire_no_others() {
+        let mut state = PartitionState::default();
+        let deletion = |partition| Body::Offset {
+            group_id: "old".to_string(),
+            topic: "orders".to_string(),
+            partition,
+            committed: None,
+        };
+        state.apply(0, 0, record(1, deletion(0)));
+        state.apply(1, 0, record(1, deletion(2)));
+
+        let expired = state.expired("old", 500, 0).expect("it expires at once");
+
+        assert_eq!(
+            expired,
+            ExpiredOffsets::Marked(vec![("orders".to_string(), 0), ("orders".to_string(), 2)])
+        );
+        assert_eq!(expired.deletions("old"), [deletion(0), deletion(2)]);
+        state.apply(2, 0, record(1, commit("old", "orders", 1, 100, None)));
+        assert_eq!(
+            state.expired("old", 500, 1_000),
+            Some(ExpiredOffsets::Group),
+            "no offset of the group is newer than the last commit in the log"
+        );
+    }
+
     #[test]
     fn given_a_group_expired_when_it_commits_again_should_no_longer_expire() {
         let mut state = PartitionState::default();
         state.apply(0, 0, record(1, commit("old", "orders", 0, 100, None)));
         state.apply(1, 0, record(1, commit("old", "orders", 1, 200, None)));
         assert!(
-            state.is_expired("old", 500, 700),
+            state.expired("old", 500, 700).is_some(),
             "the newest commit is 500 ms old"
         );
         assert!(
-            !state.is_expired("old", 500, 699),
+            state.expired("old", 500, 699).is_none(),
             "the newest commit counts, not the oldest"
         );
         assert!(
-            !state.is_expired("unknown", 500, 1_000),
+            state.expired("unknown", 500, 1_000).is_none(),
             "the log holds no offsets of the group"
         );
 
         state.apply(2, 0, record(1, commit("old", "payments", 0, 650, None)));
 
         assert!(
-            !state.is_expired("old", 500, 1_000),
+            state.expired("old", 500, 1_000).is_none(),
             "a commit to another topic counts too"
         );
         assert_eq!(state.expired_groups(500, 1_000), Vec::<String>::new());
@@ -1044,27 +1137,27 @@ mod tests {
         state.apply(0, 0, record(1, group_state(Some(group(1)))));
         state.apply(1, 0, record(1, commit("live", "orders", 0, 100, None)));
         assert!(
-            !state.is_expired("live", 500, 5_000),
+            state.expired("live", 500, 5_000).is_none(),
             "a group with members keeps its offsets"
         );
 
         state.apply(2, 3_000_000, record(1, group_state(None)));
 
         assert!(
-            !state.is_expired("live", 500, 3_499),
+            state.expired("live", 500, 3_499).is_none(),
             "the retention counts from the loss of the last member at 3000 ms"
         );
-        assert!(state.is_expired("live", 500, 3_500));
+        assert!(state.expired("live", 500, 3_500).is_some());
 
         let mut loaded = PartitionState::default();
         for (offset, body) in (0..).zip(state.checkpoint_bodies()) {
             loaded.apply(offset, 9_000_000, record(1, body));
         }
         assert!(
-            !loaded.is_expired("live", 500, 3_499),
+            loaded.expired("live", 500, 3_499).is_none(),
             "a checkpoint keeps it"
         );
-        assert!(loaded.is_expired("live", 500, 3_500));
+        assert!(loaded.expired("live", 500, 3_500).is_some());
     }
 
     /// A checkpoint goes on with a group's offsets where its last chunk ended.
@@ -1094,7 +1187,14 @@ mod tests {
             state.rewrite_unit(&unit, after, |body, _| {
                 written.push(match body {
                     Body::Offset { partition, .. } => partition,
-                    _ => -1,
+                    Body::Claim { .. }
+                    | Body::CheckpointBegin { .. }
+                    | Body::CheckpointEnd { .. }
+                    | Body::Group { .. }
+                    | Body::GroupOffsetsDeleted { .. }
+                    | Body::TopicOffsetsDeleted { .. }
+                    | Body::GroupOffsetsExpired { .. }
+                    | Body::GroupOffsetsComplete { .. } => -1,
                 });
                 true
             });

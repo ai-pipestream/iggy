@@ -49,9 +49,11 @@ const VERIFY_TIMEOUT: Duration = Duration::from_secs(30);
 /// rewrite of the partition, then the publish of its manifest.
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a deleted topic may take to leave the peer: the origin writes
-/// the tombstone on its sweep, once a minute, and the peer reads a known
-/// object again every 30 s.
-const REMOVE_TIMEOUT: Duration = Duration::from_secs(180);
+/// the tombstone on its sweep, once a minute, and purges it on a later sweep
+/// once the short test grace passes. The peer either confirms the tombstone
+/// on a second read at least a minute later or confirms its absence from the
+/// store for two minutes before removing the shadow.
+const REMOVE_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long a published message may take to reach a consumer of the shadow
 /// topic.
 const FOLLOW_TIMEOUT: Duration = Duration::from_secs(60);
@@ -650,7 +652,8 @@ async fn assert_bucket_holds_only_its_own(cluster: &GeoCluster, object: &TopicOb
     for (path, bytes) in &files {
         assert!(
             messages_in(bytes, peer).is_empty(),
-            "{path:?} in the bucket of {origin} holds messages of {peer}"
+            "{} in the bucket of {origin} holds messages of {peer}",
+            path.display()
         );
         own.extend(messages_in(bytes, origin));
     }

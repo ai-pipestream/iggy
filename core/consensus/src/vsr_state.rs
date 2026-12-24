@@ -32,7 +32,7 @@ use iggy_binary_protocol::{CHECKSUM_UNSEALED, PrepareHeader};
 use iggy_common::StorageIncarnation;
 
 use crate::{
-    ConfigurationEpoch, DVC_HEADERS_MAX, DvcHeaderKind, GroupConfiguration, MergedLog,
+    ConfigurationEpoch, DVC_HEADERS_MAX, DvcHeaderKind, DvcSuffix, GroupConfiguration, MergedLog,
     RecordedConfiguration, ReplicaSet, dvc_header_kind, dvc_suffix_decode,
 };
 
@@ -84,6 +84,9 @@ pub const ENCODED_LEN_WITHOUT_RESERVATION: usize = 66;
 /// an old view and split the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VsrState {
+    /// The replica may have acknowledged prepares its storage no longer holds,
+    /// so a restart resumes storage recovery. Only the metadata plane records
+    /// it: a partition copy is fenced again from its own files on every load.
     pub storage_recovering: bool,
     /// Cluster this superblock belongs to. Recovery rejects a mismatch: a copied or
     /// misplaced data directory. Catches misplacement only, never staleness -- an
@@ -159,15 +162,23 @@ pub struct VsrState {
 /// Persisted with the replica's view before it can vote under this log's view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdoptedView {
+    /// View of the `StartView` that announced the log.
     pub view: u32,
+    /// Group the log belongs to.
     pub group: u64,
+    /// Creation revision of the partition, zero for the metadata group.
     pub partition_incarnation: u64,
+    /// Head op of the announced log.
     pub op_head: u64,
+    /// Commit point the primary announced.
     pub commit_max: u64,
+    /// The announced headers, head first, in the order of a `DoViewChange`
+    /// suffix.
     pub headers: Vec<PrepareHeader>,
 }
 
 impl AdoptedView {
+    /// The announced log as a merge result, with no op committed elsewhere.
     #[must_use]
     pub fn merged_log(&self) -> MergedLog {
         MergedLog {
@@ -204,8 +215,9 @@ impl AdoptedView {
         if self.view > view || self.commit_max > self.op_head {
             return Err(VsrStateError::InvalidAdoptedView);
         }
-        dvc_suffix_decode(bytemuck::cast_slice(&self.headers), self.op_head, 0, 0)
-            .map_err(|_| VsrStateError::InvalidAdoptedView)?;
+        let _: DvcSuffix =
+            dvc_suffix_decode(bytemuck::cast_slice(&self.headers), self.op_head, 0, 0)
+                .map_err(|_| VsrStateError::InvalidAdoptedView)?;
         if self.headers.iter().any(|header| {
             dvc_header_kind(header) == DvcHeaderKind::Valid
                 && (header.cluster != cluster
@@ -230,6 +242,7 @@ impl AdoptedView {
 /// made durable after the binding: see [`HistoryRecovery`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HistoryCertificate {
+    /// The view whose log the WAL holds.
     pub view: u32,
     /// The WAL head the certificate is bound to.
     pub op: u64,
@@ -241,8 +254,13 @@ pub struct HistoryCertificate {
 }
 
 impl HistoryCertificate {
+    /// The certificate of `view` bound to the WAL head `op`, whose entry has
+    /// `checksum`. It keeps the low 32 bits of `checksum`.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the record has room for the low 32 bits of the checksum only, see `checksum`"
+    )]
     pub const fn new(view: u32, op: u64, checksum: u128) -> Self {
         Self {
             view,
@@ -264,7 +282,9 @@ pub enum HistoryRecovery {
     /// The original prefix is `view` history. Entries from `truncate_from` up have
     /// neither that proof nor a matching adopted identity and must be dropped.
     Certified {
+        /// The view the original prefix belongs to.
         view: u32,
+        /// The first op to drop, `None` when every entry is proven.
         truncate_from: Option<u64>,
     },
     /// Nothing proves which view the WAL holds: the record predates certificates, or
@@ -307,8 +327,8 @@ impl HistoryRecovery {
         }
     }
 
-    /// Decide from the durable record and the recovered WAL, whose entry checksums
-    /// `checksum_at` reads.
+    /// Decide from the durable record and `headers`, the recovered WAL in
+    /// ascending op order.
     ///
     /// Without a record nothing was ever made durable, so no view was adopted and
     /// the WAL is view-0 history. A solo replica's WAL is its log by definition.
@@ -316,7 +336,7 @@ impl HistoryRecovery {
     pub fn new(
         state: Option<&VsrState>,
         solo: bool,
-        checksum_at: impl Fn(u64) -> Option<u128>,
+        headers: impl IntoIterator<Item = PrepareHeader>,
     ) -> Self {
         let Some(state) = state else {
             return Self::Certified {
@@ -336,17 +356,51 @@ impl HistoryRecovery {
         else {
             return Self::Unproven;
         };
+        let mut headers = headers.into_iter();
         // A rewrite or refill for a later view runs only once that view is durable,
-        // so while it is not, every entry is still this view's history.
+        // so while it is not, every entry is still this view's history. A primary
+        // of an earlier build could journal its own prepare before that, and only
+        // a view that this member leads matches it. A later view alone does not:
+        // a repair installs committed entries of a view not entered here (including
+        // restamped copies of this replica's own earlier prepares, which keep their
+        // original `header.replica`), and a source entry resent to a target names a
+        // view of its own configuration.
         if state.view == certificate.view {
+            let (recorded_epoch, member, replica_count) = state.configuration.as_deref().map_or(
+                (0, Some(state.replica_id), state.replica_count),
+                |recorded| {
+                    (
+                        u64::from(recorded.configuration.epoch()),
+                        recorded.configuration.members().member(state.replica_id),
+                        recorded.configuration.members().len(),
+                    )
+                },
+            );
+            let recorded_view = state.view;
+            let checkpoint_op = state.checkpoint_op;
             return Self::Certified {
                 view: certificate.view,
-                truncate_from: None,
+                truncate_from: (replica_count > 0)
+                    .then_some(member)
+                    .flatten()
+                    .and_then(|member| {
+                        let replica_count = u32::from(replica_count);
+                        headers
+                            .find(|header| {
+                                header.view > recorded_view
+                                    && header.replica == member
+                                    && header.view % replica_count == u32::from(member)
+                                    && header.configuration_epoch == recorded_epoch
+                                    && header.op > checkpoint_op
+                            })
+                            .map(|header| header.op)
+                    }),
             };
         }
         let anchored = certificate.op <= state.checkpoint_op;
         if anchored
-            || checksum_at(certificate.op).is_some_and(|checksum| certificate.binds(checksum))
+            || headers
+                .any(|header| header.op == certificate.op && certificate.binds(header.checksum))
         {
             return Self::Certified {
                 view: certificate.view,
@@ -375,7 +429,10 @@ impl VsrState {
     /// in its high half and the bound checksum in its low half. The plus one keeps a
     /// certificate for view 0 apart from an old record's zero.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`offset_reserved` packs the view plus one and the checksum, 32 bits each"
+    )]
     pub const fn history_certificate(&self) -> Option<HistoryCertificate> {
         let view = (self.offset_reserved >> 32) as u32;
         if view == 0 {
@@ -555,18 +612,18 @@ impl TryFrom<&[u8]> for VsrState {
                 });
             }
         }
-        let bytes = &padded;
+        let record = &padded;
         let state = Self {
-            cluster: u128::from_le_bytes(field(bytes, 0)),
-            replica_id: bytes[16],
-            replica_count: bytes[17],
-            view: u32::from_le_bytes(field(bytes, 18)),
-            log_view: u32::from_le_bytes(field(bytes, 22)),
-            commit_max: u64::from_le_bytes(field(bytes, 26)),
-            checkpoint_op: u64::from_le_bytes(field(bytes, 34)),
-            checkpoint_checksum: u128::from_le_bytes(field(bytes, 42)),
-            offset_frontier: u64::from_le_bytes(field(bytes, 58)),
-            offset_reserved: u64::from_le_bytes(field(bytes, 66)),
+            cluster: u128::from_le_bytes(field(record, 0)),
+            replica_id: record[16],
+            replica_count: record[17],
+            view: u32::from_le_bytes(field(record, 18)),
+            log_view: u32::from_le_bytes(field(record, 22)),
+            commit_max: u64::from_le_bytes(field(record, 26)),
+            checkpoint_op: u64::from_le_bytes(field(record, 34)),
+            checkpoint_checksum: u128::from_le_bytes(field(record, 42)),
+            offset_frontier: u64::from_le_bytes(field(record, 58)),
+            offset_reserved: u64::from_le_bytes(field(record, 66)),
             adopted_view,
             configuration,
             storage_recovering,
@@ -686,19 +743,28 @@ fn field<const N: usize>(bytes: &[u8], start: usize) -> [u8; N] {
 pub enum VsrStateError {
     /// The record did not match any supported fixed or extended layout.
     WrongLength {
+        /// Length of the current fixed layout, in bytes.
         expected: usize,
+        /// Length of the record, in bytes.
         actual: usize,
     },
     /// The record violates `log_view <= view`, so it cannot be a state any replica
     /// reached.
     LogViewAheadOfView {
+        /// The recorded view.
         view: u32,
+        /// The recorded `log_view`.
         log_view: u32,
     },
+    /// The recovery section has a version this build cannot read.
     UnsupportedVersion {
+        /// The recorded version.
         version: u16,
     },
+    /// The adopted view evidence is malformed, or cannot describe the
+    /// recorded view.
     InvalidAdoptedView,
+    /// The adopted view belongs to another group or partition incarnation.
     AdoptedGroupMismatch,
     /// The configuration section is malformed or contradicts the record.
     InvalidConfiguration,
@@ -734,6 +800,12 @@ impl fmt::Display for VsrStateError {
 impl std::error::Error for VsrStateError {}
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code discards the results that it does not assert on and reuses names for \
+              each step"
+)]
 mod tests {
     use super::*;
     use crate::dvc_blank;
@@ -1003,13 +1075,25 @@ mod tests {
         const BINDING: u64 = 10;
         const OLD_VIEW: u32 = 5;
         const ADOPTED_VIEW: u32 = 6;
+        const LED_VIEW: u32 = 7;
+        // The replica of every record here.
+        const OWN: u8 = 1;
+        const PEER: u8 = 0;
         // Low bits set, so a binding that kept only the op would not match.
         const CHECKSUM_LOW_BITS: u128 = 0x00C0_FFEE;
         let checksum_of = |op: u64| u128::from(op) << 64 | CHECKSUM_LOW_BITS;
-        let checksum_at = |op: u64| (op <= WAL_HEAD).then(|| checksum_of(op));
+        let journal_with_head = |view: u32, replica: u8| {
+            (1..=WAL_HEAD).map(move |op| PrepareHeader {
+                op,
+                checksum: checksum_of(op),
+                view: if op < WAL_HEAD { OLD_VIEW } else { view },
+                replica,
+                ..PrepareHeader::default()
+            })
+        };
         let bound = |op: u64| HistoryCertificate::new(OLD_VIEW, op, checksum_of(op));
         let decide = |state: Option<VsrState>, solo: bool| {
-            HistoryRecovery::new(state.as_ref(), solo, checksum_at)
+            HistoryRecovery::new(state.as_ref(), solo, journal_with_head(OLD_VIEW, OWN))
         };
         let certified = |view: u32, truncate_from: Option<u64>| HistoryRecovery::Certified {
             view,
@@ -1035,7 +1119,46 @@ mod tests {
         // No later view was recorded, so every entry is the certified view's,
         // above the binding too.
         let same_view = record(OLD_VIEW, OLD_VIEW, 0, bound(BINDING));
-        assert_eq!(decide(Some(same_view), false), certified(OLD_VIEW, None));
+        assert_eq!(
+            decide(Some(same_view.clone()), false),
+            certified(OLD_VIEW, None)
+        );
+        // Unless this replica prepared an entry of a later view that it leads:
+        // it led that view before the record held it. A restamped copy of its
+        // own earlier prepare in a peer's view keeps `header.replica == OWN`,
+        // so a view this replica does not lead must stay.
+        let own_led_head = || journal_with_head(LED_VIEW, OWN);
+        assert_eq!(
+            HistoryRecovery::new(Some(&same_view), false, own_led_head()),
+            certified(OLD_VIEW, Some(WAL_HEAD))
+        );
+        assert_eq!(
+            HistoryRecovery::new(
+                Some(&same_view),
+                false,
+                journal_with_head(ADOPTED_VIEW, OWN)
+            ),
+            certified(OLD_VIEW, None)
+        );
+        // A repair installed the entry of a peer, and a checkpoint covers its op.
+        assert_eq!(
+            HistoryRecovery::new(Some(&same_view), false, journal_with_head(LED_VIEW, PEER)),
+            certified(OLD_VIEW, None)
+        );
+        let covered = record(OLD_VIEW, OLD_VIEW, WAL_HEAD, bound(BINDING));
+        assert_eq!(
+            HistoryRecovery::new(Some(&covered), false, own_led_head()),
+            certified(OLD_VIEW, None)
+        );
+        // The later view of an entry from the configuration before says nothing.
+        let entered = VsrState {
+            configuration: configured_record(&[0, 1, 2]).configuration,
+            ..same_view
+        };
+        assert_eq!(
+            HistoryRecovery::new(Some(&entered), false, own_led_head()),
+            certified(OLD_VIEW, None)
+        );
         // A later view was recorded, during its view change or after adopting
         // it: entries above the binding were journaled for it and are dropped.
         for log_view in [OLD_VIEW, ADOPTED_VIEW] {
@@ -1339,5 +1462,70 @@ mod tests {
             headers: vec![newer, older],
         });
         state
+    }
+
+    #[test]
+    fn given_a_dynamic_configuration_when_recovering_history_should_match_member_index() {
+        const OLD_VIEW: u32 = 5;
+        const ADOPTED_VIEW: u32 = 6;
+        const WAL_HEAD: u64 = 4;
+        let state = VsrState {
+            replica_id: 2,
+            view: OLD_VIEW,
+            log_view: OLD_VIEW,
+            checkpoint_op: 0,
+            ..configured_record(&[2, 5, 7])
+        }
+        .with_history_certificate(Some(HistoryCertificate::new(OLD_VIEW, 3, 3)));
+        let epoch = u64::from(
+            state
+                .configuration
+                .as_ref()
+                .expect("dynamic")
+                .configuration
+                .epoch(),
+        );
+        let headers = |view: u32, replica: u8| {
+            (1..=WAL_HEAD).map(move |op| PrepareHeader {
+                op,
+                checksum: u128::from(op),
+                view: if op < WAL_HEAD { OLD_VIEW } else { view },
+                replica,
+                configuration_epoch: epoch,
+                ..PrepareHeader::default()
+            })
+        };
+        assert_eq!(
+            HistoryRecovery::new(Some(&state), false, headers(ADOPTED_VIEW, 0)),
+            HistoryRecovery::Certified {
+                view: OLD_VIEW,
+                truncate_from: Some(WAL_HEAD),
+            },
+            "member 0 is node 2 itself and leads view {ADOPTED_VIEW}"
+        );
+        assert_eq!(
+            HistoryRecovery::new(Some(&state), false, headers(ADOPTED_VIEW + 1, 0)),
+            HistoryRecovery::Certified {
+                view: OLD_VIEW,
+                truncate_from: None,
+            },
+            "restamped copy of member 0's prepare in peer-led view must stay"
+        );
+        assert_eq!(
+            HistoryRecovery::new(Some(&state), false, headers(ADOPTED_VIEW, 1)),
+            HistoryRecovery::Certified {
+                view: OLD_VIEW,
+                truncate_from: None,
+            },
+            "member 1 is peer node 5"
+        );
+        assert_eq!(
+            HistoryRecovery::new(Some(&state), false, headers(ADOPTED_VIEW, 2)),
+            HistoryRecovery::Certified {
+                view: OLD_VIEW,
+                truncate_from: None,
+            },
+            "member 2 is peer node 7, even though its index equals node 2's id"
+        );
     }
 }

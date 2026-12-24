@@ -27,6 +27,7 @@
 //! `DescribeGroups` handlers report it as `Empty` from there.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -124,14 +125,26 @@ impl Phase {
     }
 }
 
-/// Outcome of one state-machine step: answer now, or park until `wake_at`.
+/// Outcome of one state-machine step: answer now, or park until `wake_at` and hold `waiting`
+/// until the resume step ran.
 pub enum Step<T> {
     Respond(T),
     Wait {
         member_id: StrBytes,
+        waiting: Waiting,
         wake_at: Instant,
     },
 }
+
+/// Held by a request for as long as its member waits for the answer, on a barrier or on a store in
+/// the coordinator log.
+///
+/// A connection serves one request at a time, so the member cannot send a heartbeat meanwhile, and
+/// its session must not end. The member shares the count, so a request that is cancelled stops
+/// waiting without a call. It is cloned only under the coordinator's lock, so a tick sees every
+/// request that waits.
+#[derive(Clone, Default)]
+pub struct Waiting(Arc<()>);
 
 /// Outcome of one `JoinGroup` step when the coordinator log keeps the groups.
 pub enum JoinStep {
@@ -146,12 +159,15 @@ pub enum JoinStep {
 /// What [`finish_replacement`] needs to answer a replaced static member, or to put the member it
 /// replaced back.
 pub struct Replacement {
+    generation_id: i32,
     instance_id: StrBytes,
     old_member_id: StrBytes,
     new_member_id: StrBytes,
     previous_leader: StrBytes,
     supports_skip_assignment: bool,
-    previous: PreviousJoin,
+    previous: Box<PreviousJoin>,
+    /// Held until the member is answered.
+    _waiting: Waiting,
 }
 
 /// What a join changes on a member, as it was before.
@@ -167,9 +183,10 @@ struct PreviousJoin {
 pub enum SyncStep {
     Step(Step<SyncResult>),
     /// The leader's sync completes the generation. Store this state, then call
-    /// [`finish_store`]. Until then the group stays `CompletingRebalance`, so no member learns its
-    /// assignment before the state is stored.
-    Store(GroupSnapshot),
+    /// [`finish_store`], and hold the leader's [`Waiting`] until then. The group stays
+    /// `CompletingRebalance` meanwhile, so no member learns its assignment before the state is
+    /// stored.
+    Store(GroupSnapshot, Waiting),
 }
 
 /// What one `LeaveGroup` removed, which decides how the group reacts afterwards.
@@ -189,6 +206,8 @@ pub struct Member {
     protocols: Vec<(StrBytes, Bytes)>,
     assignment: Bytes,
     session_deadline: Instant,
+    /// Shared with each request of this member that waits for its answer.
+    waiting: Waiting,
     /// Has this member rejoined in the rebalance currently being prepared?
     rejoined: bool,
     /// Has this member sent `SyncGroup` in the current generation?
@@ -197,6 +216,11 @@ pub struct Member {
     /// completion means a rebalance that starts before the waiter wakes cannot change what the
     /// member is told about the generation it just completed.
     join_response: Option<JoinResult>,
+    /// The answer to each `SyncGroup` of this member that waits, set when the leader's sync
+    /// completes the generation, and dropped when the next generation forms. Never taken: a
+    /// follower that lost its connection syncs again on a new one, and the first request still
+    /// waits here.
+    sync_response: Option<SyncResult>,
 }
 
 /// Copy what a member keeps out of the request frame.
@@ -223,9 +247,11 @@ impl Member {
             protocols: retained_protocols(&request.protocols),
             assignment: Bytes::new(),
             session_deadline: now + request.session_timeout,
+            waiting: Waiting::default(),
             rejoined: true,
             synced: false,
             join_response: None,
+            sync_response: None,
         }
     }
 
@@ -268,6 +294,11 @@ impl Member {
         self.rebalance_timeout = previous.rebalance_timeout;
         self.protocols = previous.protocols;
         self.session_deadline = now + self.session_timeout;
+    }
+
+    /// Does a request of this member wait for its answer?
+    fn waits(&self) -> bool {
+        Arc::strong_count(&self.waiting.0) > 1
     }
 
     fn roster_bytes(&self, member_id: &StrBytes) -> usize {
@@ -392,6 +423,9 @@ impl GroupState {
     /// The group a coordinator log kept, `Stable` in the generation it stored. Each member's
     /// session starts again at `now`, and it keeps only the selected protocol, as Kafka's
     /// coordinator does when it loads a group. `None` for a snapshot with no members.
+    ///
+    /// The log does not say which members synced, so each counts as synced. A sync deadline would
+    /// remove healthy members too, which send no second `SyncGroup`.
     pub(super) fn restore(
         snapshot: &GroupSnapshot,
         now: Instant,
@@ -422,9 +456,11 @@ impl GroupState {
                     .collect(),
                 assignment: stored.assignment.clone(),
                 session_deadline: now + session_timeout,
+                waiting: Waiting::default(),
                 rejoined: false,
                 synced: true,
                 join_response: None,
+                sync_response: None,
             };
             group.insert_member(str_bytes(&stored.member_id), member);
         }
@@ -504,13 +540,13 @@ impl GroupState {
         }
     }
 
-    /// Every stored deadline is already due. Pending ids count: a group still waiting on
-    /// `MEMBER_ID_REQUIRED` is visible until that id expires. An empty map is vacuously due,
-    /// which only matters for a group tick should already have removed.
+    /// Every stored deadline is already due, and no member waits for an answer. Pending ids count:
+    /// a group still waiting on `MEMBER_ID_REQUIRED` is visible until that id expires. An empty map
+    /// is vacuously due, which only matters for a group tick should already have removed.
     fn deadlines_elapsed(&self, now: Instant) -> bool {
         self.members
             .values()
-            .all(|member| member.session_deadline <= now)
+            .all(|member| member.session_deadline <= now && !member.waits())
             && self.pending.values().all(|deadline| *deadline <= now)
     }
 
@@ -544,7 +580,51 @@ impl GroupState {
             request.group_instance_id.as_ref(),
             &request.protocols,
         );
-        others + joining > config.max_group_roster_bytes
+        let roster_bytes = others + joining;
+        let overflows = roster_bytes > config.max_group_roster_bytes;
+        if overflows {
+            tracing::warn!(
+                group_id = request.group_id.as_str(),
+                bytes = roster_bytes,
+                max_group_roster_bytes = config.max_group_roster_bytes,
+                "a group's member list is over the roster cap; rejecting JoinGroup. \
+                 IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES raises the cap"
+            );
+        }
+        overflows
+    }
+
+    /// Whether the group has more members than `config` admits. Only a new member is refused
+    /// then: the members that the group has can rejoin.
+    fn over_member_count(&self, config: &GroupCoordinatorConfig) -> bool {
+        self.members.len() > config.max_members_per_group
+    }
+
+    /// The variables of the byte caps that this group exceeds as it stands. These stop a rejoin
+    /// too: a `JoinGroup` or an assignment over the member cap is refused, and so is a `JoinGroup`
+    /// that leaves the member list over the roster cap.
+    fn byte_caps_exceeded(&self, config: &GroupCoordinatorConfig) -> Vec<&'static str> {
+        let mut exceeded = Vec::new();
+        let over_member_cap = self.members.values().any(|member| {
+            let joined = join_bytes(
+                &self.protocol_type,
+                &member.protocols,
+                member.group_instance_id.as_ref(),
+            );
+            joined.max(member.assignment.len()) > config.max_member_blob_bytes
+        });
+        if over_member_cap {
+            exceeded.push("IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES");
+        }
+        let roster_bytes: usize = self
+            .members
+            .iter()
+            .map(|(member_id, member)| member.roster_bytes(member_id))
+            .sum();
+        if roster_bytes > config.max_group_roster_bytes {
+            exceeded.push("IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES");
+        }
+        exceeded
     }
 
     fn max_rebalance_timeout(&self) -> Duration {
@@ -571,10 +651,19 @@ impl GroupState {
             .map(|(id, _)| id.clone())
             .collect();
         for id in &expired_pending {
-            self.pending.remove(id);
+            let _: Option<Instant> = self.pending.remove(id);
         }
         changed |= !expired_pending.is_empty();
 
+        // A member whose request waits cannot send a heartbeat, so its session starts again here,
+        // whoever ticks the group. The sweep would evict the member that did the right thing,
+        // while one that never rejoined survives on its heartbeats. Kafka exempts such a member
+        // outright (`MemberMetadata.hasSatisfiedHeartbeat`: `isAwaitingJoin || isAwaitingSync`).
+        // Here its deadline stays in `next_deadline`, so no park sleeps through the whole
+        // rebalance window.
+        for member in self.members.values_mut().filter(|member| member.waits()) {
+            member.session_deadline = now + member.session_timeout;
+        }
         let expired: Vec<StrBytes> = self
             .members
             .iter()
@@ -626,10 +715,11 @@ impl GroupState {
     /// Adds a member, indexing it under its instance id when it names one.
     fn insert_member(&mut self, member_id: StrBytes, member: Member) {
         if let Some(instance_id) = &member.group_instance_id {
-            self.static_members
+            let _: Option<StrBytes> = self
+                .static_members
                 .insert(instance_id.clone(), member_id.clone());
         }
-        self.members.insert(member_id, member);
+        let _: Option<Member> = self.members.insert(member_id, member);
     }
 
     /// Removes a member for good. Its instance id goes with it.
@@ -639,7 +729,7 @@ impl GroupState {
             .remove(member_id)
             .and_then(|member| member.group_instance_id)
         {
-            self.static_members.remove(&instance_id);
+            let _: Option<StrBytes> = self.static_members.remove(&instance_id);
         }
         if self.leader.as_ref() == Some(member_id) {
             self.leader = self.members.keys().next().cloned();
@@ -755,6 +845,29 @@ impl GroupState {
         self.next_deadline().unwrap_or(floor).max(floor)
     }
 
+    /// Parks a request of `member_id` until the group's next deadline.
+    fn park<T>(&self, member_id: &StrBytes, now: Instant) -> Step<T> {
+        Step::Wait {
+            member_id: member_id.clone(),
+            waiting: self.waiting(member_id),
+            wake_at: self.wake_at(now),
+        }
+    }
+
+    /// What a request of `member_id` holds while it waits. For a member that is not here, it keeps
+    /// nobody alive.
+    fn waiting(&self, member_id: &StrBytes) -> Waiting {
+        self.members
+            .get(member_id)
+            .map_or_default(|member| member.waiting.clone())
+    }
+
+    fn restart_session(&mut self, member_id: &StrBytes, now: Instant) {
+        if let Some(member) = self.members.get_mut(member_id) {
+            member.session_deadline = now + member.session_timeout;
+        }
+    }
+
     fn prepare_rebalance(&mut self, now: Instant, trigger: Option<&StrBytes>) {
         self.phase = Phase::PreparingRebalance;
         self.storing = None;
@@ -848,6 +961,7 @@ impl GroupState {
             member.synced = false;
             member.rejoined = false;
             member.assignment = Bytes::new();
+            member.sync_response = None;
             // An absent member is not parked, so a snapshot would only be served stale later. Its
             // session keeps running from its last heartbeat.
             if absent {
@@ -962,7 +1076,7 @@ impl GroupState {
         let Some(mut member) = self.members.remove(&replacement.new_member_id) else {
             return;
         };
-        member.undo_join(replacement.previous, now);
+        member.undo_join(*replacement.previous, now);
         self.insert_member(replacement.old_member_id.clone(), member);
         if self.leader.as_ref() == Some(&replacement.new_member_id) {
             self.leader = Some(replacement.old_member_id);
@@ -1011,6 +1125,12 @@ impl GroupState {
         // keeps running toward expiry.
         for member in self.members.values_mut().filter(|member| member.synced) {
             member.session_deadline = now + member.session_timeout;
+            member.sync_response = Some(SyncResult {
+                error: ERROR_NONE,
+                protocol_type: Some(self.protocol_type.clone()),
+                protocol_name: self.protocol_name.clone(),
+                assignment: member.assignment.clone(),
+            });
         }
         self.phase = Phase::Stable;
         self.bump();
@@ -1119,7 +1239,7 @@ impl GroupState {
 fn assignments_by_member(assignments: &[(StrBytes, Bytes)]) -> HashMap<&StrBytes, &Bytes> {
     let mut by_member = HashMap::with_capacity(assignments.len());
     for (member_id, blob) in assignments {
-        by_member.entry(member_id).or_insert(blob);
+        let _: &mut &Bytes = by_member.entry(member_id).or_insert(blob);
     }
     by_member
 }
@@ -1136,6 +1256,11 @@ fn duration_millis(value: Duration) -> u32 {
 
 /// Restores the groups a coordinator log kept. A group already here keeps its own state: its
 /// members joined after the snapshot was stored.
+///
+/// The caps apply when a member joins, so a restored group keeps every member, past the caps
+/// here too. A gateway with lower caps than the one that stored the group warns. Past the member
+/// count, the group admits no new member. Past a byte cap, a rejoin or a sync can be refused, so
+/// the next rebalance of the group can fail.
 pub fn restore_groups(
     groups: &mut Groups,
     config: &GroupCoordinatorConfig,
@@ -1148,9 +1273,64 @@ pub fn restore_groups(
             continue;
         }
         if let Some(group) = GroupState::restore(snapshot, now, config.max_rebalance_timeout) {
-            groups.insert(group_id, group);
+            if group.over_member_count(config) {
+                tracing::warn!(
+                    group_id = group_id.as_str(),
+                    members = group.members.len(),
+                    max_members_per_group = config.max_members_per_group,
+                    "a group restored from the coordinator log has more members than \
+                     IGGY_KAFKA_MAX_MEMBERS_PER_GROUP admits on this gateway. Its members can \
+                     rejoin, but a new member gets GROUP_MAX_SIZE_REACHED until the group is \
+                     below the cap. Give every gateway the same caps"
+                );
+            }
+            let exceeded = group.byte_caps_exceeded(config);
+            if !exceeded.is_empty() {
+                tracing::warn!(
+                    group_id = group_id.as_str(),
+                    members = group.members.len(),
+                    caps = ?exceeded,
+                    "a group restored from the coordinator log is over the byte caps of this \
+                     gateway. A JoinGroup or an assignment that is still over them is refused, so \
+                     the next rebalance of the group can fail. Give every gateway the same caps"
+                );
+            }
+            let _: Option<GroupState> = groups.insert(group_id, group);
         }
     }
+    let exceeded = capacity_exceeded(groups, config);
+    if !exceeded.is_empty() {
+        tracing::warn!(
+            groups = groups.len(),
+            max_groups = config.max_groups,
+            members = total_members(groups),
+            max_total_members = config.max_total_members,
+            caps = ?exceeded,
+            "the groups restored from the coordinator log take this gateway over its group or \
+             member cap, so new groups and members get COORDINATOR_NOT_AVAILABLE until enough \
+             leave. Size these caps for every group this gateway can take over"
+        );
+    }
+}
+
+/// The variables of the caps that all groups together exceed.
+fn capacity_exceeded(groups: &Groups, config: &GroupCoordinatorConfig) -> Vec<&'static str> {
+    let mut exceeded = Vec::new();
+    if groups.len() > config.max_groups {
+        exceeded.push("IGGY_KAFKA_MAX_GROUPS");
+    }
+    if total_members(groups) > config.max_total_members {
+        exceeded.push("IGGY_KAFKA_MAX_TOTAL_MEMBERS");
+    }
+    exceeded
+}
+
+/// The members of all groups, with the ids handed out and not yet joined.
+fn total_members(groups: &Groups) -> usize {
+    groups
+        .values()
+        .map(|group| group.members.len() + group.pending.len())
+        .sum()
 }
 
 /// Ticks every group and drops the ones that emptied.
@@ -1176,12 +1356,12 @@ pub fn evict(groups: &mut Groups, leaves: impl Fn(&str) -> bool) -> usize {
 
 /// Tick every group and drop the ones that emptied, returning how many were reclaimed.
 ///
-/// A group is only ever ticked by a request naming it, so a group whose consumers all died is
-/// never reclaimed on its own: it holds its slot against `max_groups` and its members against
-/// `max_total_members` forever. Clients that mint a fresh group id per run, which
-/// `kafka-console-consumer` does, then walk the gateway into permanent rejection. This runs only
-/// where a cap is about to reject, so the cost lands on the path that would otherwise wedge and
-/// never on the hot path.
+/// Only the coordinator log sweeps the groups. Without it, a group is only ever ticked by a
+/// request naming it, so a group whose consumers all died is never reclaimed on its own: it holds
+/// its slot against `max_groups` and its members against `max_total_members` forever. Clients that
+/// mint a fresh group id per run, which `kafka-console-consumer` does, then walk the gateway into
+/// permanent rejection. This runs only where a cap is about to reject, so the cost lands on the
+/// path that would otherwise wedge and never on the hot path.
 fn reclaim_expired(groups: &mut Groups, now: Instant, except: &StrBytes) -> usize {
     let before = groups.len();
     // `except` is the group the caller is mid-way through admitting. It is legitimately empty
@@ -1206,7 +1386,7 @@ fn tick_group(groups: &mut Groups, group_id: &StrBytes, now: Instant) -> bool {
     group.tick(now);
     if group.is_empty() {
         // Its offsets stay in Iggy, and the admin APIs find the group there.
-        groups.remove(group_id);
+        let _: Option<GroupState> = groups.remove(group_id);
         return false;
     }
     true
@@ -1245,23 +1425,42 @@ fn join_request_error(config: &GroupCoordinatorConfig, request: &JoinRequest) ->
     if request.protocols.len() > MAX_PROTOCOLS_PER_MEMBER || legacy_strings_too_long(request) {
         return Some(ERROR_INVALID_REQUEST);
     }
-    // Names count too: they are retained alongside the metadata, and a request can carry many
-    // long ones while declaring almost no metadata at all. `protocol_type` is retained on the
-    // group itself and echoed for every listed group, so it counts the same way.
-    let retained_bytes: usize = request.protocol_type.len()
-        + request
-            .protocols
-            .iter()
-            .map(|(name, metadata)| name.len() + metadata.len())
-            .sum::<usize>()
-        + request
-            .group_instance_id
-            .as_ref()
-            .map_or(0, |id| id.as_str().len());
+    let retained_bytes = join_bytes(
+        &request.protocol_type,
+        &request.protocols,
+        request.group_instance_id.as_ref(),
+    );
     if retained_bytes > config.max_member_blob_bytes {
+        // Java answers this code with "See the broker logs", so the log names the cap.
+        tracing::warn!(
+            group_id = request.group_id.as_str(),
+            bytes = retained_bytes,
+            max_member_blob_bytes = config.max_member_blob_bytes,
+            protocols = request.protocols.len(),
+            "a JoinGroup is over the member cap, which counts the metadata of every protocol it \
+             lists (one per assignor), their names, the protocol type and the instance id; \
+             rejecting it. IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES raises the cap"
+        );
         return Some(ERROR_INVALID_REQUEST);
     }
     None
+}
+
+/// What the member cap counts of one `JoinGroup`: the metadata of every protocol it lists, one per
+/// assignor of a Java consumer. Names count too: they are retained alongside the metadata, and a
+/// request can carry many long ones while declaring almost no metadata at all. `protocol_type`
+/// is retained on the group itself and echoed for every listed group, so it counts the same way.
+fn join_bytes(
+    protocol_type: &StrBytes,
+    protocols: &[(StrBytes, Bytes)],
+    group_instance_id: Option<&StrBytes>,
+) -> usize {
+    protocol_type.len()
+        + protocols
+            .iter()
+            .map(|(name, metadata)| name.len() + metadata.len())
+            .sum::<usize>()
+        + group_instance_id.map_or(0, |id| id.len())
 }
 
 /// A client-supplied `member_id`, `group_instance_id`, and each protocol `name` are echoed as
@@ -1308,16 +1507,17 @@ fn ensure_group(
         return Err(ERROR_UNKNOWN_MEMBER_ID);
     }
     if groups.len() >= config.max_groups {
-        reclaim_expired(groups, now, &request.group_id);
+        let _: usize = reclaim_expired(groups, now, &request.group_id);
     }
     if groups.len() >= config.max_groups {
         tracing::warn!(
             max_groups = config.max_groups,
-            "consumer group limit reached; rejecting JoinGroup"
+            "consumer group limit reached; rejecting JoinGroup. IGGY_KAFKA_MAX_GROUPS raises the \
+             cap"
         );
         return Err(ERROR_COORDINATOR_NOT_AVAILABLE);
     }
-    groups.insert(
+    let _: Option<GroupState> = groups.insert(
         owned_str(&request.group_id),
         GroupState::new(owned_str(&request.protocol_type), now),
     );
@@ -1344,7 +1544,7 @@ pub fn join_step(
 /// `join_step`, except that with `store_first` a static member that takes its instance id over
 /// in `Stable` asks for the group to be stored before it is answered.
 pub fn join_or_store_step(
-    groups: &mut Groups,
+    all_groups: &mut Groups,
     config: &GroupCoordinatorConfig,
     request: &JoinRequest,
     now: Instant,
@@ -1361,7 +1561,7 @@ pub fn join_or_store_step(
     // ever expire and release it.
     let reject_created = |groups: &mut Groups, created: bool, error: i16| {
         if created {
-            groups.remove(&request.group_id);
+            let _: Option<GroupState> = groups.remove(&request.group_id);
         }
         reject(error)
     };
@@ -1370,19 +1570,19 @@ pub fn join_or_store_step(
         return reject(error);
     }
 
-    let created = match ensure_group(groups, config, request, now) {
+    let created = match ensure_group(all_groups, config, request, now) {
         Ok(fresh) => fresh,
         Err(error) => return reject(error),
     };
 
-    let Some(group) = groups.get_mut(&request.group_id) else {
+    let Some(group) = all_groups.get_mut(&request.group_id) else {
         return reject(ERROR_UNKNOWN_MEMBER_ID);
     };
 
     if group.protocol_type != request.protocol_type
         || !group.protocols_compatible(&request.member_id, &request.protocols)
     {
-        return reject_created(groups, created, ERROR_INCONSISTENT_GROUP_PROTOCOL);
+        return reject_created(all_groups, created, ERROR_INCONSISTENT_GROUP_PROTOCOL);
     }
 
     if request.member_id.is_empty()
@@ -1396,21 +1596,21 @@ pub fn join_or_store_step(
     }
 
     if request.member_id.is_empty() {
-        return JoinStep::Step(join_new_member(groups, config, request, created, now));
+        return JoinStep::Step(join_new_member(all_groups, config, request, created, now));
     }
 
     if group.pending.contains_key(&request.member_id) {
         // Kafka hands pending ids to dynamic joins only and throws on a static one. 25 sends the
         // client back with an empty member id, where its instance id is resolved.
         if request.group_instance_id.is_some() {
-            group.pending.remove(&request.member_id);
+            let _: Option<Instant> = group.pending.remove(&request.member_id);
             let departed = Departures {
                 members: false,
                 pending: true,
             };
             group.after_departure(&departed, now);
             if group.is_empty() {
-                groups.remove(&request.group_id);
+                let _: Option<GroupState> = all_groups.remove(&request.group_id);
             }
             return reject(ERROR_UNKNOWN_MEMBER_ID);
         }
@@ -1446,7 +1646,7 @@ pub fn join_or_store_step(
 /// A join with no member id and no instance held: capacity checks, then `MEMBER_ID_REQUIRED` or
 /// direct admission.
 fn join_new_member(
-    groups: &mut Groups,
+    all_groups: &mut Groups,
     config: &GroupCoordinatorConfig,
     request: &JoinRequest,
     created: bool,
@@ -1454,43 +1654,43 @@ fn join_new_member(
 ) -> Step<JoinResult> {
     let reject = |groups: &mut Groups, error: i16| {
         if created {
-            groups.remove(&request.group_id);
+            let _: Option<GroupState> = groups.remove(&request.group_id);
         }
         Step::Respond(JoinResult::error(error, request.member_id.clone()))
     };
-    let total_members = |groups: &Groups| {
-        groups
-            .values()
-            .map(|group| group.members.len() + group.pending.len())
-            .sum::<usize>()
-    };
-    if total_members(groups) >= config.max_total_members {
-        reclaim_expired(groups, now, &request.group_id);
+    if total_members(all_groups) >= config.max_total_members {
+        let _: usize = reclaim_expired(all_groups, now, &request.group_id);
     }
-    let at_capacity = total_members(groups) >= config.max_total_members;
+    let at_capacity = total_members(all_groups) >= config.max_total_members;
 
-    let Some(group) = groups.get_mut(&request.group_id) else {
-        return reject(groups, ERROR_UNKNOWN_MEMBER_ID);
+    let Some(group) = all_groups.get_mut(&request.group_id) else {
+        return reject(all_groups, ERROR_UNKNOWN_MEMBER_ID);
     };
     if group.members.len() + group.pending.len() >= config.max_members_per_group {
-        return reject(groups, ERROR_GROUP_MAX_SIZE_REACHED);
+        tracing::warn!(
+            group_id = request.group_id.as_str(),
+            max_members_per_group = config.max_members_per_group,
+            "a group is full; rejecting JoinGroup. IGGY_KAFKA_MAX_MEMBERS_PER_GROUP raises the cap"
+        );
+        return reject(all_groups, ERROR_GROUP_MAX_SIZE_REACHED);
     }
     if at_capacity {
         tracing::warn!(
             max_total_members = config.max_total_members,
-            "consumer group member limit reached; rejecting JoinGroup"
+            "consumer group member limit reached; rejecting JoinGroup. \
+             IGGY_KAFKA_MAX_TOTAL_MEMBERS raises the cap"
         );
-        return reject(groups, ERROR_COORDINATOR_NOT_AVAILABLE);
+        return reject(all_groups, ERROR_COORDINATOR_NOT_AVAILABLE);
     }
     let member_id = generate_member_id(request);
     // Checked before an id is handed out too, so a member that could never be admitted is
     // not sent round a `MEMBER_ID_REQUIRED` trip first.
     if group.roster_overflows(config, &member_id, request) {
-        return reject(groups, ERROR_GROUP_MAX_SIZE_REACHED);
+        return reject(all_groups, ERROR_GROUP_MAX_SIZE_REACHED);
     }
     // A static member is admitted directly, as in Kafka: its instance id already names it.
     if request.require_known_member_id && request.group_instance_id.is_none() {
-        group
+        let _: Option<Instant> = group
             .pending
             .insert(member_id.clone(), now + request.session_timeout);
         group.bump();
@@ -1547,26 +1747,37 @@ fn rejoin_step(
     }
 }
 
-/// Keep a member parked on a barrier alive across the session sweep.
+/// Whether `request` may join while a deletion of the group's offsets runs. Only a member that joins
+/// with the subscription it has may: it adds no topic to those the group subscribes to.
 ///
-/// A parked member is inside its own `JoinGroup` or `SyncGroup` call and cannot send a
-/// heartbeat, so
-/// the sweep would evict the member that did the right thing while one that never rejoined
-/// survives on its heartbeats. Kafka exempts them outright
-/// (`MemberMetadata.hasSatisfiedHeartbeat`: `isAwaitingJoin || isAwaitingSync`). Refreshing
-/// rather than exempting keeps the member's own session deadline chained in `next_deadline`,
-/// which is what stops a park from pinning a connection for the whole rebalance window.
-fn refresh_parked_session(
-    groups: &mut Groups,
-    group_id: &StrBytes,
-    member_id: &StrBytes,
-    now: Instant,
-) {
-    if let Some(group) = groups.get_mut(group_id)
-        && let Some(member) = group.members.get_mut(member_id)
-    {
-        member.session_deadline = now + member.session_timeout;
+/// The caller refuses any other join with a code that clients retry. A member that gets it keeps its
+/// session: the Java consumer sends no heartbeat while it joins, so its retries are all that shows
+/// it alive.
+pub fn joins_during_deletion(groups: &mut Groups, request: &JoinRequest, now: Instant) -> bool {
+    if !tick_group(groups, &request.group_id, now) {
+        return false;
     }
+    let Some(group) = groups.get_mut(&request.group_id) else {
+        return false;
+    };
+    let instance_id = request.group_instance_id.as_ref();
+    // A static member that restarted has no member id yet, and its instance id names it.
+    let member_id = if request.member_id.is_empty() {
+        instance_id.and_then(|instance_id| group.static_holder(instance_id))
+    } else {
+        Some(&request.member_id)
+    };
+    let Some(member_id) = member_id.cloned() else {
+        return false;
+    };
+    if group.validate_member(&member_id, instance_id).is_err() {
+        return false;
+    }
+    group.restart_session(&member_id, now);
+    group
+        .members
+        .get(&member_id)
+        .is_some_and(|member| member.protocols == request.protocols)
 }
 
 /// The waiter is checked against its instance id's holder again, so one whose instance was
@@ -1579,7 +1790,6 @@ pub fn join_resume_step(
     group_instance_id: Option<&StrBytes>,
     now: Instant,
 ) -> Step<JoinResult> {
-    refresh_parked_session(groups, group_id, member_id, now);
     if !tick_group(groups, group_id, now) {
         return Step::Respond(JoinResult::error(
             ERROR_UNKNOWN_MEMBER_ID,
@@ -1618,14 +1828,24 @@ pub fn heartbeat_step(
     if generation_id != group.generation_id {
         return ERROR_ILLEGAL_GENERATION;
     }
-    if let Some(member) = group.members.get_mut(member_id) {
-        member.session_deadline = now + member.session_timeout;
-    }
+    group.restart_session(member_id, now);
     if group.phase == Phase::PreparingRebalance {
         ERROR_REBALANCE_IN_PROGRESS
     } else {
         ERROR_NONE
     }
+}
+
+/// How long a gateway that takes the group over keeps `member_id` at least when the member does not
+/// come to it: until its session ends, which starts again there, or until a rebalance that another
+/// member opens ends without it. `None` when the group has no such member.
+pub fn kept_without_contact(
+    groups: &Groups,
+    group_id: &StrBytes,
+    member_id: &StrBytes,
+) -> Option<Duration> {
+    let member = groups.get(group_id)?.members.get(member_id)?;
+    Some(member.session_timeout.min(member.rebalance_timeout))
 }
 
 #[cfg(test)]
@@ -1638,7 +1858,7 @@ pub fn sync_step(
     match sync_or_store_step(groups, config, request, now, false) {
         SyncStep::Step(step) => step,
         // Asked for no store, so never reached.
-        SyncStep::Store(_) => Step::Respond(SyncResult::error(ERROR_UNKNOWN_SERVER_ERROR)),
+        SyncStep::Store(..) => Step::Respond(SyncResult::error(ERROR_UNKNOWN_SERVER_ERROR)),
     }
 }
 
@@ -1654,10 +1874,12 @@ pub fn sync_or_store_step(
     if !tick_group(groups, &request.group_id, now) {
         return SyncStep::Step(Step::Respond(SyncResult::error(ERROR_UNKNOWN_MEMBER_ID)));
     }
-    let oversized = request
+    let largest_assignment = request
         .assignments
         .iter()
-        .any(|(_, blob)| blob.len() > config.max_member_blob_bytes);
+        .map(|(_, blob)| blob.len())
+        .max()
+        .unwrap_or(0);
 
     let Some(group) = groups.get_mut(&request.group_id) else {
         return SyncStep::Step(Step::Respond(SyncResult::error(ERROR_UNKNOWN_MEMBER_ID)));
@@ -1683,7 +1905,14 @@ pub fn sync_or_store_step(
             ERROR_INCONSISTENT_GROUP_PROTOCOL,
         )));
     }
-    if oversized {
+    if largest_assignment > config.max_member_blob_bytes {
+        tracing::warn!(
+            group_id = request.group_id.as_str(),
+            bytes = largest_assignment,
+            max_member_blob_bytes = config.max_member_blob_bytes,
+            "an assignment is over the member cap; rejecting SyncGroup. \
+             IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES raises the cap"
+        );
         return SyncStep::Step(Step::Respond(SyncResult::error(ERROR_INVALID_REQUEST)));
     }
 
@@ -1691,9 +1920,7 @@ pub fn sync_or_store_step(
         Phase::PreparingRebalance => Step::Respond(SyncResult::error(ERROR_REBALANCE_IN_PROGRESS)),
         Phase::Stable => {
             group.mark_synced(&request.member_id);
-            if let Some(member) = group.members.get_mut(&request.member_id) {
-                member.session_deadline = now + member.session_timeout;
-            }
+            group.restart_session(&request.member_id, now);
             Step::Respond(group.sync_result(&request.member_id))
         }
         // A leader that syncs again while its first sync is stored waits like a follower.
@@ -1710,46 +1937,47 @@ pub fn sync_or_store_step(
                         .collect(),
                 );
                 group.mark_synced(&request.member_id);
-                if let Some(member) = group.members.get_mut(&request.member_id) {
-                    member.session_deadline = now + member.session_timeout;
-                }
-                return SyncStep::Store(snapshot);
+                group.restart_session(&request.member_id, now);
+                return SyncStep::Store(snapshot, group.waiting(&request.member_id));
             }
             group.apply_assignments(&request.assignments, now);
             Step::Respond(group.sync_result(&request.member_id))
         }
         Phase::CompletingRebalance => {
             group.mark_synced(&request.member_id);
-            if let Some(member) = group.members.get_mut(&request.member_id) {
-                member.session_deadline = now + member.session_timeout;
-            }
-            Step::Wait {
-                member_id: request.member_id.clone(),
-                wake_at: group.wake_at(now),
-            }
+            group.restart_session(&request.member_id, now);
+            group.park(&request.member_id, now)
         }
     };
     SyncStep::Step(step)
 }
 
-/// Ends the store that [`sync_or_store_step`] asked for, and answers the leader. Once stored, the
-/// group turns `Stable` and its parked members get their assignments. A refused store opens a
-/// rebalance, and the leader gets `refusal`. A group that moved on during the store, because a
-/// member left or a session ended, answers `REBALANCE_IN_PROGRESS`. A group that is gone answers
-/// the refusal of the store, else `gone`.
+/// Ends the store that [`sync_or_store_step`] asked for, and answers the leader that sent
+/// `request`. Once stored, the group turns `Stable` and its parked members get their assignments. A
+/// refused store opens a rebalance, and the leader gets the refusal. A group that moved on during
+/// the store, because a member left or a session ended, answers `REBALANCE_IN_PROGRESS`. A leader
+/// that is no longer a member changes nothing. A group that is gone answers the refusal of the
+/// store, else `gone`.
 pub fn finish_store(
     groups: &mut Groups,
-    group_id: &StrBytes,
-    member_id: &StrBytes,
-    generation_id: i32,
+    request: &SyncRequest,
     stored: Result<(), i16>,
     gone: i16,
     now: Instant,
 ) -> SyncResult {
-    let Some(group) = groups.get_mut(group_id) else {
+    let Some(group) = groups.get_mut(&request.group_id) else {
         return SyncResult::error(stored.err().unwrap_or(gone));
     };
-    if group.phase != Phase::CompletingRebalance || group.generation_id != generation_id {
+    // A group that emptied during the store can have formed again, up to the same generation and a
+    // store of its own. Member ids do not repeat, so the leader of that store is another member.
+    if let Err(error) =
+        group.validate_member(&request.member_id, request.group_instance_id.as_ref())
+    {
+        return SyncResult::error(error);
+    }
+    // The store can outlast the session, with no tick since.
+    group.restart_session(&request.member_id, now);
+    if group.phase != Phase::CompletingRebalance || group.generation_id != request.generation_id {
         return SyncResult::error(ERROR_REBALANCE_IN_PROGRESS);
     }
     let Some(assignments) = group.storing.take() else {
@@ -1758,7 +1986,7 @@ pub fn finish_store(
     match stored {
         Ok(()) => {
             group.apply_assignments(&assignments, now);
-            group.sync_result(member_id)
+            group.sync_result(&request.member_id)
         }
         Err(refusal) => {
             group.prepare_rebalance(now, None);
@@ -1776,7 +2004,6 @@ pub fn sync_resume_step(
     generation_id: i32,
     now: Instant,
 ) -> Step<SyncResult> {
-    refresh_parked_session(groups, group_id, member_id, now);
     if !tick_group(groups, group_id, now) {
         return Step::Respond(SyncResult::error(ERROR_UNKNOWN_MEMBER_ID));
     }
@@ -1786,15 +2013,20 @@ pub fn sync_resume_step(
     if let Err(error) = group.validate_member(member_id, group_instance_id) {
         return Step::Respond(SyncResult::error(error));
     }
-    if group.generation_id != generation_id || group.phase == Phase::PreparingRebalance {
+    if group.generation_id != generation_id {
         return Step::Respond(SyncResult::error(ERROR_REBALANCE_IN_PROGRESS));
     }
-    if group.phase == Phase::Stable {
-        return Step::Respond(group.sync_result(member_id));
+    if let Some(result) = group
+        .members
+        .get(member_id)
+        .and_then(|member| member.sync_response.clone())
+    {
+        return Step::Respond(result);
     }
-    Step::Wait {
-        member_id: member_id.clone(),
-        wake_at: group.wake_at(now),
+    match group.phase {
+        Phase::PreparingRebalance => Step::Respond(SyncResult::error(ERROR_REBALANCE_IN_PROGRESS)),
+        Phase::Stable => Step::Respond(group.sync_result(member_id)),
+        Phase::CompletingRebalance => group.park(member_id, now),
     }
 }
 
@@ -1828,7 +2060,7 @@ pub fn leave_step(groups: &mut Groups, request: &LeaveRequest, now: Instant) -> 
     group.after_departure(&departed, now);
 
     if group.is_empty() {
-        groups.remove(&request.group_id);
+        let _: Option<GroupState> = groups.remove(&request.group_id);
     }
     LeaveResult {
         error: ERROR_NONE,
@@ -1856,7 +2088,7 @@ pub fn group_removal(groups: &mut Groups, group_id: &StrBytes, now: Instant) -> 
 /// with one of those ids gets `UNKNOWN_MEMBER_ID`, and the client joins again from scratch.
 pub fn remove_empty(groups: &mut Groups, group_id: &StrBytes, now: Instant) {
     if group_removal(groups, group_id, now) == GroupRemoval::Empty {
-        groups.remove(group_id);
+        let _: Option<GroupState> = groups.remove(group_id);
     }
 }
 
@@ -1898,12 +2130,12 @@ fn add_subscription_topics(metadata: &[u8], topics: &mut HashSet<String>) -> Opt
     for _ in 0..count {
         let len = usize::try_from(take_i16(&mut rest)?).ok()?;
         let (name, after) = rest.split_at_checked(len)?;
-        topics.insert(String::from_utf8_lossy(name).into_owned());
+        let _: bool = topics.insert(String::from_utf8_lossy(name).into_owned());
         rest = after;
     }
     // A negative length is null user data.
     if let Ok(user_data_len) = usize::try_from(take_i32(&mut rest)?) {
-        rest.get(..user_data_len)?;
+        let _: &[u8] = rest.get(..user_data_len)?;
     }
     Some(())
 }
@@ -1949,7 +2181,7 @@ pub fn describe_groups(
 ) -> Vec<Option<GroupDescription>> {
     let group_ids = dedup_first_seen(group_ids);
     for group_id in &group_ids {
-        tick_group(groups, group_id, now);
+        let _: bool = tick_group(groups, group_id, now);
     }
     choose_described(version, groups, &group_ids, max_frame_size)
         .into_iter()
@@ -2294,7 +2526,7 @@ fn admit(
     request: &JoinRequest,
     now: Instant,
 ) -> Step<JoinResult> {
-    group.pending.remove(member_id);
+    let _: Option<Instant> = group.pending.remove(member_id);
     // A pending id arrives back as the client's copy of it, a view into its request frame.
     let member_id = &owned_str(member_id);
     group.insert_member(
@@ -2311,6 +2543,10 @@ fn admit(
             }
             let cap = group.rebalance_started + group.max_rebalance_timeout();
             group.join_deadline = Some((now + config.initial_rebalance_delay).min(cap));
+        } else if group.join_deadline.is_none() {
+            // The last member went while an id was on its way back, which closed the window. An
+            // id that nobody claims would hold this member until that id's session ends.
+            group.join_deadline = Some(now + group.max_rebalance_timeout());
         }
         group.bump();
     } else {
@@ -2346,16 +2582,18 @@ fn replace_static(
     let previous_leader = group.leader.clone().unwrap_or_default();
     let instance_id = request.group_instance_id.clone().unwrap_or_default();
     let holder = group.static_members.get_mut(&instance_id);
-    let (Some(holder), Some(mut member)) = (holder, group.members.remove(old_member_id)) else {
+    let (Some(holder), Some(mut rejoining)) = (holder, group.members.remove(old_member_id)) else {
         return JoinStep::Step(Step::Respond(JoinResult::error(
             ERROR_UNKNOWN_MEMBER_ID,
             request.member_id.clone(),
         )));
     };
     *holder = new_member_id.clone();
-    let previous = member.previous_join();
-    member.rejoin(request, now, config.max_rebalance_timeout);
-    group.members.insert(new_member_id.clone(), member);
+    let previous = rejoining.previous_join();
+    rejoining.rejoin(request, now, config.max_rebalance_timeout);
+    // A request of the previous incarnation can still wait, and says nothing about this one.
+    rejoining.waiting = Waiting::default();
+    let _: Option<Member> = group.members.insert(new_member_id.clone(), rejoining);
     if group.leader.as_ref() == Some(old_member_id) {
         group.leader = Some(new_member_id.clone());
     }
@@ -2371,12 +2609,14 @@ fn replace_static(
                 group.mark_synced(&new_member_id);
                 group.bump();
                 let replacement = Replacement {
+                    generation_id: group.generation_id,
                     instance_id,
                     old_member_id: old_member_id.clone(),
+                    _waiting: group.waiting(&new_member_id),
                     new_member_id,
                     previous_leader,
                     supports_skip_assignment: request.supports_skip_assignment,
-                    previous,
+                    previous: Box::new(previous),
                 };
                 if store_first {
                     return JoinStep::Store(group.snapshot(), replacement);
@@ -2397,6 +2637,11 @@ fn replace_static(
 /// as Kafka does, and it gets the refusal with no member id. A member that another join of its
 /// instance replaced meanwhile gets `FENCED_INSTANCE_ID`, and one whose instance left gets
 /// `UNKNOWN_MEMBER_ID`. A group that is gone answers the refusal of the store, else `gone`.
+///
+/// Once a rebalance opened during the store, the new member id stays, also after a refusal. The
+/// leader can already assign to it, and the member takes it over when it joins again. While that
+/// rebalance is open, a stored member gets `UNKNOWN_MEMBER_ID` to join again at once. Java clients
+/// before 2.8 throw on `REBALANCE_IN_PROGRESS` in a `JoinGroup` answer.
 pub fn finish_replacement(
     groups: &mut Groups,
     group_id: &StrBytes,
@@ -2413,10 +2658,20 @@ pub fn finish_replacement(
         Some(_) => return JoinResult::error(ERROR_FENCED_INSTANCE_ID, StrBytes::new()),
         None => return JoinResult::error(ERROR_UNKNOWN_MEMBER_ID, StrBytes::new()),
     }
+    // As in `finish_store`.
+    group.restart_session(&replacement.new_member_id, now);
+    let unchanged =
+        group.phase == Phase::Stable && group.generation_id == replacement.generation_id;
     match stored {
-        Ok(()) => group.replaced_result(&replacement),
+        Ok(()) if unchanged => group.replaced_result(&replacement),
+        Ok(()) if group.phase == Phase::PreparingRebalance => {
+            JoinResult::error(ERROR_UNKNOWN_MEMBER_ID, StrBytes::new())
+        }
+        Ok(()) => group.current_generation_result(&replacement.new_member_id),
         Err(refusal) => {
-            group.undo_replacement(replacement, now);
+            if unchanged {
+                group.undo_replacement(replacement, now);
+            }
             JoinResult::error(refusal, StrBytes::new())
         }
     }
@@ -2435,16 +2690,13 @@ fn park_or_respond(group: &mut GroupState, member_id: &StrBytes, now: Instant) -
     // Two calls can be in flight for one member id, and only one snapshot is ever minted, so the
     // loser finds nothing here. While a barrier is open it is right to wait for the next one.
     // Once it has closed there is nothing left to wait for, and parking again would be
-    // permanent: the session refresh on resume means such a waiter is never reaped, so it would
-    // hold its connection, its `max_connections` permit and its member slot until the process
-    // dies, and the group could never empty for reclamation either.
+    // permanent: a member that waits is never reaped, so the waiter would hold its connection,
+    // its `max_connections` permit and its member slot until the process dies, and the group
+    // could never empty for reclamation either.
     if group.phase != Phase::PreparingRebalance {
         return Step::Respond(group.current_generation_result(member_id));
     }
-    Step::Wait {
-        member_id: member_id.clone(),
-        wake_at: group.wake_at(now),
-    }
+    group.park(member_id, now)
 }
 
 /// Kafka shapes a member id as `groupInstanceId-UUID` for a static member, and as `clientId-UUID`

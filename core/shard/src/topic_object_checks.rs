@@ -27,7 +27,6 @@
 use crate::shards_table::ShardsTable;
 use crate::{FinishedTopicObjectCheck, IggyShard, LifecycleFrame, ShardFrame};
 use consensus::PartitionsHandle;
-use iggy_common::IggyTimestamp;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use partitions::TopicObjects;
@@ -69,25 +68,29 @@ where
 
     /// Stage a pass over the partitions of geo topics on this shard's pump.
     /// A refused frame is picked up by the timer's next tick.
-    pub fn request_check_topic_objects(&self, now: IggyTimestamp) {
+    pub fn request_check_topic_objects(&self, monotonic_now: u64) {
         let Some(sender) = self.senders.get(self.id as usize) else {
             return;
         };
-        let _ = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::CheckTopicObjects {
-            now,
-        }));
+        // The timer's next tick stages a refused pass again.
+        let _: Option<()> = sender
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::CheckTopicObjects {
+                monotonic_now,
+            }))
+            .ok();
     }
 
     /// Run a pass over the partitions of geo topics on the pump. Does
     /// nothing on a shard without topic objects.
-    pub(crate) fn on_check_topic_objects(&self, now: IggyTimestamp) {
+    pub(crate) fn on_check_topic_objects(&self, monotonic_now: u64) {
         let Some(topic_objects) = self.topic_objects() else {
             return;
         };
         // Every pass settles all of them, whatever partition they are for, so
         // a result is not left waiting for a partition that is gone.
-        let undelivered = std::mem::take(&mut *self.topic_object_checks.undelivered.borrow_mut());
-        for finished in &undelivered {
+        let undelivered_results =
+            std::mem::take(&mut *self.topic_object_checks.undelivered.borrow_mut());
+        for finished in &undelivered_results {
             self.on_topic_object_check_finished(finished);
         }
 
@@ -101,7 +104,7 @@ where
             let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
                 continue;
             };
-            let Some((id, key, scope)) = partition.begin_topic_object_check(now) else {
+            let Some((id, key, scope)) = partition.begin_topic_object_check(monotonic_now) else {
                 continue;
             };
             let created_revision = partition.created_revision();
@@ -111,14 +114,14 @@ where
             // Through the bus, not the runtime directly: the simulator
             // supplies its own executor.
             self.bus.spawn(async move {
-                let finished = Box::new(FinishedTopicObjectCheck {
+                let finished_check = Box::new(FinishedTopicObjectCheck {
                     namespace,
                     created_revision,
                     id,
                     outcome: read.await,
                 });
                 let frame =
-                    ShardFrame::lifecycle(LifecycleFrame::TopicObjectCheckFinished(finished));
+                    ShardFrame::lifecycle(LifecycleFrame::TopicObjectCheckFinished(finished_check));
                 // The partition starts no other read until it sees this
                 // result, so a refused frame must not lose it.
                 if let Err(
@@ -145,7 +148,7 @@ where
             partition.finish_topic_object_check(
                 finished.id,
                 &finished.outcome,
-                IggyTimestamp::from(self.bus.realtime_micros()),
+                self.bus.monotonic_micros(),
             );
         }
     }

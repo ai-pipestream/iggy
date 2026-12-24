@@ -31,7 +31,6 @@ import (
 
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
 	ierror "github.com/apache/iggy/foreign/go/errors"
-	"github.com/apache/iggy/foreign/go/internal/command"
 )
 
 const (
@@ -50,6 +49,7 @@ type replicaSlot struct {
 	link             *tcpLink
 	cancel           context.CancelFunc
 	retriesExhausted bool
+	firstDialDone    bool
 }
 
 type replicaLinks struct {
@@ -59,6 +59,7 @@ type replicaLinks struct {
 	slots           map[uint8]*replicaSlot
 	primary         uint8
 	hasPrimary      bool
+	clustered       bool
 	hasRoster       atomic.Bool // changes under mu, read without it by routed calls
 	roster          []string
 	rosterOrder     []uint8
@@ -257,13 +258,15 @@ func (r *replicaLinks) install(metadata *iggcon.ClusterMetadata) error {
 	// A single node advertises its own view of its address, such as a bind
 	// address or a container name. Only the configured endpoint is known to
 	// reach it.
-	if len(order) == 1 {
-		endpoints[order[0]] = r.client.config.serverAddress
-	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.ctx == nil || r.ctx.Err() != nil {
 		return ierror.ErrNotConnected
+	}
+	r.clustered = r.clustered || len(metadata.Nodes) > 1 || (len(order) == 1 && len(r.rosterOrder) == 1 && order[0] != r.rosterOrder[0])
+	single := !r.clustered && len(order) == 1
+	if single {
+		endpoints[order[0]] = r.client.config.serverAddress
 	}
 	r.primary, r.hasPrimary = primary, hasPrimary
 	r.hasRoster.Store(true)
@@ -285,7 +288,7 @@ func (r *replicaLinks) install(metadata *iggcon.ClusterMetadata) error {
 			continue
 		}
 		slot := &replicaSlot{endpoint: endpoint}
-		if linkReady(r.bootstrap) && (len(endpoints) == 1 || r.bootstrap.endpoint == endpoint) {
+		if linkReady(r.bootstrap) && (single || r.bootstrap.endpoint == endpoint) {
 			slot.link = r.bootstrap
 			r.bootstrap = nil
 			r.wakeRequestsLocked()
@@ -324,6 +327,9 @@ func (r *replicaLinks) runSlot(ctx context.Context, id uint8, slot *replicaSlot,
 	initial := true
 	for {
 		r.mu.Lock()
+		if !initial {
+			slot.firstDialDone = true
+		}
 		link := slot.link
 		r.mu.Unlock()
 		if linkReady(link) {
@@ -503,6 +509,13 @@ func (r *replicaLinks) replicaID(link *tcpLink) (uint8, bool) {
 	return 0, false
 }
 
+func (r *replicaLinks) routeUnavailable(id uint8) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	slot := r.slots[id]
+	return slot == nil || (slot.link != nil || slot.firstDialDone) && !linkReady(slot.link)
+}
+
 func (r *replicaLinks) contains(id uint8) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -537,6 +550,7 @@ func (r *replicaLinks) startHeartbeat() {
 		defer tasks.Done()
 		ticker := time.NewTicker(r.client.config.heartbeatInterval)
 		defer ticker.Stop()
+		silence := silenceWatch{timeout: r.client.config.silenceTimeout}
 		for {
 			select {
 			case <-ctx.Done():
@@ -562,7 +576,7 @@ func (r *replicaLinks) startHeartbeat() {
 			}
 			r.mu.Unlock()
 			var pingTasks sync.WaitGroup
-			for _, link := range ready {
+			for _, link := range silence.retire(ready) {
 				pingTasks.Add(1)
 				go func(link *tcpLink) {
 					defer pingTasks.Done()
@@ -571,8 +585,7 @@ func (r *replicaLinks) startHeartbeat() {
 					r.client.mtx.Lock()
 					fence := r.client.sessionFence
 					r.client.mtx.Unlock()
-					_, err := r.client.readOnLink(pingCtx, link, command.PingCode, nil, nil)
-					if isSessionError(err) {
+					if err := r.client.probeLink(pingCtx, link); isSessionError(err) {
 						r.client.recoverSession(fence)
 					}
 				}(link)
@@ -589,6 +602,51 @@ func (r *replicaLinks) stopHeartbeat() {
 		r.heartbeatCancel()
 		r.heartbeatCancel = nil
 	}
+}
+
+// silenceWatch finds, at each tick of one heartbeat, the links that went
+// silent. A replica that came back at a new address leaves the old connection
+// open for as long as TCP retransmits, and nothing sent on it is answered.
+//
+// A ping that fails closes no link. The server can answer a ping late, or
+// refuse it while its queue is full, and the link still carries the requests
+// that wait on it. Every byte that the link reads counts, a refusal and the
+// reply to another request too. The heartbeat pings every ready link at each
+// tick, so only a link whose peer is gone, or whose writer cannot send, reads
+// nothing for the whole timeout.
+type silenceWatch struct {
+	timeout time.Duration
+	// readings holds, for each link of the last tick, the tick that last saw
+	// the link read something.
+	readings map[*tcpLink]linkReading
+}
+
+// linkReading is how many reads a link had counted at a tick.
+type linkReading struct {
+	heard uint64
+	at    time.Time
+}
+
+// retire closes the links of ready that read nothing for the timeout, so that
+// their slots dial again, and returns the links to ping.
+func (w *silenceWatch) retire(ready []*tcpLink) []*tcpLink {
+	now := time.Now()
+	readings := make(map[*tcpLink]linkReading, len(ready))
+	kept := ready[:0]
+	for _, link := range ready {
+		reading, watched := w.readings[link]
+		if heard := link.heard.Load(); !watched || heard != reading.heard {
+			reading = linkReading{heard: heard, at: now}
+		}
+		if now.Sub(reading.at) >= w.timeout {
+			link.close(ierror.ErrTransientNotCommitted)
+			continue
+		}
+		readings[link] = reading
+		kept = append(kept, link)
+	}
+	w.readings = readings
+	return kept
 }
 
 func (r *replicaLinks) disconnect(wait bool) {

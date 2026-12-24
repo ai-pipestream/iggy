@@ -62,6 +62,10 @@ const FOLLOWED: [MetadataChangeGroup; 5] = [
 /// change shows here within about this long, plus the replication lag of the node it reads.
 const FOLLOW_INTERVAL: Duration = Duration::from_millis(250);
 
+/// How long after the start of a read that reached the end of the log the board still follows the
+/// log. A follower that reads every [`FOLLOW_INTERVAL`] stays inside it through a few slow reads.
+const FRESH_FOR: Duration = Duration::from_secs(2);
+
 /// The first pause, and the longest, after a read that failed.
 const RETRY_PAUSE_FIRST: Duration = Duration::from_millis(250);
 const RETRY_PAUSE_MAX: Duration = Duration::from_secs(10);
@@ -75,10 +79,13 @@ pub struct TopicShape {
     /// The op of Iggy's metadata log that created the Iggy topic. A topic created again under the
     /// name gets another.
     pub incarnation: u64,
-    pub partitions: u32,
+    /// When Iggy created the topic, in microseconds since the Unix epoch. A read of the topic
+    /// returns the same time.
+    pub(crate) created_at: u64,
+    pub(crate) partitions: u32,
     /// Iggy's numeric ids of the stream and the topic, which permission grants name.
     pub stream_id: u32,
-    pub topic_id: u32,
+    pub(crate) topic_id: u32,
     /// Whether the topic is geo, which a shadow topic of another datacenter's geo topic reads as.
     /// Another datacenter can move the offsets of its groups, so only Iggy holds them.
     pub geo: bool,
@@ -87,7 +94,7 @@ pub struct TopicShape {
 /// A Kafka topic that the change log shows deleted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeletedTopic {
-    pub name: String,
+    pub(crate) name: String,
     /// See [`TopicShape::incarnation`].
     pub incarnation: u64,
 }
@@ -113,11 +120,20 @@ pub(super) struct Follower {
 
 /// What the change log last said of each Iggy user, for the connections that authenticated as
 /// one.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PermissionBoard {
     /// Moves with each change, so a connection looks a user up only after one.
     revision: AtomicU64,
+    /// The revision of the last time the board lost track of the log: a gap in it, the end of the
+    /// reads, or a read of the current state. See [`Self::missed_changes_since`].
+    missed: AtomicU64,
     users: Mutex<Users>,
+    /// When the board was made. `fresh_until` counts from it.
+    start: Instant,
+    /// Until when the board follows the log, in nanoseconds after `start`: [`FRESH_FOR`] after
+    /// the start of the last read that reached the end of the log. 0 before the first one, after
+    /// a gap in the log, and once the gateway stops reading the log. See [`Self::follows`].
+    fresh_until: AtomicU64,
 }
 
 /// What an Iggy user can do, as the change log last said.
@@ -152,9 +168,48 @@ struct UserEntry {
 }
 
 impl PermissionBoard {
+    /// The current revision. It moves with each change that the board takes, so a connection that
+    /// keeps the revision of its login asks [`Self::changed_since`] only after a change.
     #[must_use]
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
+    }
+
+    /// Whether the board follows Iggy's metadata change log: a read that reached the end of the
+    /// log started less than 2 s ago. Each change of a user that the node it read committed
+    /// before that start shows in [`Self::changed_since`]. Takes no lock, so a connection can ask
+    /// at each request.
+    #[must_use]
+    pub fn follows(&self) -> bool {
+        self.since_start(Instant::now()) < self.fresh_until.load(Ordering::Acquire)
+    }
+
+    /// Whether the board can have missed a change of a user after revision `seen`: it found a gap
+    /// in the log since, stopped reading the log, or read the current state. A password change
+    /// can hide in the part it missed. Takes no lock, so a connection can ask at each request.
+    #[must_use]
+    pub fn missed_changes_since(&self, seen: u64) -> bool {
+        self.missed.load(Ordering::Acquire) > seen
+    }
+
+    /// Records a read that started at `started` and reached the end of the log.
+    fn reached_the_end(&self, started: Instant) {
+        self.fresh_until
+            .store(self.since_start(started + FRESH_FOR), Ordering::Release);
+    }
+
+    /// Stops following the log, after a gap in it and once the gateway stops reading it. From
+    /// here on the board can miss changes, so [`Self::missed_changes_since`] moves past every
+    /// revision before, also if no read of the current state follows.
+    fn stop_following(&self) {
+        self.fresh_until.store(0, Ordering::Release);
+        self.lose_track(&lock(&self.users));
+    }
+
+    /// Moves [`Self::missed_changes_since`] past every revision before. `_users` is the users
+    /// lock, under which the revision moves.
+    fn lose_track(&self, _users: &Users) {
+        self.missed.store(self.next_revision(), Ordering::Release);
     }
 
     /// What changed for Iggy user `user`, named `username`, after revision `seen`, if anything
@@ -233,7 +288,8 @@ impl PermissionBoard {
     }
 
     /// The users of a current state read. A user that it left out is revoked. Revoked users that
-    /// it left out are dropped, so users that never come back do not pile up.
+    /// it left out are dropped, so users that never come back do not pile up. The read moves
+    /// [`Self::missed_changes_since`] past every revision before it.
     fn replace(&self, current: HashMap<UserKey, (String, UserAccess)>) {
         let mut users = lock(&self.users);
         let held = users.by_key.len();
@@ -265,11 +321,62 @@ impl PermissionBoard {
             let revision = self.next_revision();
             users.set(user, &username, access, revision);
         }
+        // A user that the read shows unchanged can still have changed its password in the gap,
+        // also during a login that started after the gap was found.
+        self.lose_track(&users);
+        drop(users);
     }
 
     /// Under the users lock only, so a reader that sees the revision also sees the entry.
     fn next_revision(&self) -> u64 {
         self.revision.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// The nanoseconds from the start of the board to `at`, 0 for an earlier `at`.
+    fn since_start(&self, at: Instant) -> u64 {
+        u64::try_from(at.saturating_duration_since(self.start).as_nanos()).unwrap_or(u64::MAX)
+    }
+}
+
+impl Default for PermissionBoard {
+    fn default() -> Self {
+        Self {
+            revision: AtomicU64::default(),
+            missed: AtomicU64::default(),
+            users: Mutex::default(),
+            start: Instant::now(),
+            fresh_until: AtomicU64::default(),
+        }
+    }
+}
+
+/// What the follower shows on the board, for the tests of the SASL credential cache.
+#[cfg(test)]
+impl PermissionBoard {
+    pub(crate) fn show_user(&self, user: UserKey, username: &str, access: UserAccess) {
+        self.set(user, username, access);
+    }
+
+    pub(crate) fn show_password_change(&self, user: UserKey, username: &str) {
+        self.end_sessions(user, username);
+    }
+
+    pub(crate) fn show_permissions(&self, user: UserKey, username: &str, grants: Grants) {
+        self.set_permissions(user, username, grants);
+    }
+
+    pub(crate) fn show_current_state(&self, current: HashMap<UserKey, (String, UserAccess)>) {
+        self.replace(current);
+    }
+
+    /// The board follows the log for `period` from now.
+    pub(crate) fn show_following_for(&self, period: Duration) {
+        self.fresh_until
+            .store(self.since_start(Instant::now() + period), Ordering::Release);
+    }
+
+    pub(crate) fn show_lost_log(&self) {
+        self.stop_following();
     }
 }
 
@@ -302,7 +409,7 @@ impl Users {
         if let Some(entry) = self.by_key.get_mut(&user) {
             entry.revoked = revision;
         }
-        self.revoked_names.insert(username.to_owned(), revision);
+        let _: Option<u64> = self.revoked_names.insert(username.to_owned(), revision);
     }
 
     fn set(&mut self, user: UserKey, username: &str, access: UserAccess, revision: u64) {
@@ -315,13 +422,13 @@ impl Users {
         });
         if entry.username != username {
             let renamed = mem::replace(&mut entry.username, username.to_owned());
-            self.revoked_names.insert(renamed, revision);
+            let _: Option<u64> = self.revoked_names.insert(renamed, revision);
         }
         entry.changed = revision;
         entry.access = access;
         if revokes {
             entry.revoked = revision;
-            self.revoked_names.insert(username.to_owned(), revision);
+            let _: Option<u64> = self.revoked_names.insert(username.to_owned(), revision);
         }
     }
 }
@@ -341,8 +448,11 @@ impl UserAccess {
 enum Next {
     /// It read the current state, anchored at this cursor. The changes after it come at once.
     Rebuilt(MetadataChangeCursor),
-    /// Read the changes after this cursor after a pause.
+    /// It read every change up to the end of the log. Read the changes after this cursor after a
+    /// pause.
     At(MetadataChangeCursor),
+    /// The node has not applied this cursor yet. Read from it again after a pause.
+    Behind(MetadataChangeCursor),
     /// Read the current state after a pause: the log no longer holds the changes after the
     /// position, or the node answered behind during a current state read.
     Rebuild,
@@ -417,11 +527,14 @@ impl Follower {
         F: Fn(MetadataChangesQuery) -> Fut + Send + Sync,
         Fut: Future<Output = Result<MetadataChanges, BridgeError>> + Send,
     {
+        // However the follower stops, the board stops following at once.
+        let _stopped = StopsFollowing(Arc::clone(&self.permissions));
         let mut mirror = Mirror::default();
         let mut position = None;
         let mut pause = RETRY_PAUSE_FIRST;
         let mut failing = false;
         loop {
+            let started = Instant::now();
             let next = match position {
                 None => self.rebuild(&read, &mut mirror).await,
                 Some(cursor) => self.catch_up(&read, &mut mirror, cursor).await,
@@ -438,8 +551,17 @@ impl Follower {
                             position = Some(anchor);
                             continue;
                         }
-                        Next::At(cursor) => position = Some(cursor),
-                        Next::Rebuild => position = None,
+                        Next::At(cursor) => {
+                            self.permissions.reached_the_end(started);
+                            position = Some(cursor);
+                        }
+                        Next::Behind(cursor) => position = Some(cursor),
+                        Next::Rebuild => {
+                            // The board misses the changes of the gap until it reads the
+                            // current state again.
+                            self.permissions.stop_following();
+                            position = None;
+                        }
                     }
                     FOLLOW_INTERVAL
                 }
@@ -447,8 +569,9 @@ impl Follower {
                     warn!(
                         "the bridge's Iggy user lacks the manage_servers permission, so the \
                          gateway cannot read Iggy's metadata change log. It lists the Kafka \
-                         groups that hold offsets with one Iggy call per topic instead, and an \
-                         open connection keeps its permissions until it closes"
+                         groups that hold offsets with one Iggy call per topic instead, an open \
+                         connection keeps its permissions until it closes, and every SASL login \
+                         goes to Iggy, since the credential cache needs the log"
                     );
                     self.groups.fall_back();
                     return;
@@ -461,11 +584,13 @@ impl Follower {
                         %error,
                         "Iggy does not serve its metadata change log to the gateway. It lists \
                          the Kafka groups that hold offsets with one Iggy call per topic instead, \
-                         and an open connection keeps its permissions until it closes"
+                         an open connection keeps its permissions until it closes, and every \
+                         SASL login goes to Iggy, since the credential cache needs the log"
                     );
                     self.groups.fall_back();
                     return;
                 }
+                // The board keeps what it read, and stops following once that read is too old.
                 Err(error) => {
                     if failing {
                         debug!(%error, "could not read Iggy's metadata change log");
@@ -538,7 +663,7 @@ impl Follower {
             match page.status {
                 MetadataChangeStatus::Ok => {}
                 // A node that has not applied the position yet. The same read works later.
-                MetadataChangeStatus::Behind => return Ok(Next::At(cursor)),
+                MetadataChangeStatus::Behind => return Ok(Next::Behind(cursor)),
                 MetadataChangeStatus::Expired | MetadataChangeStatus::Reset => {
                     info!(
                         status = %page.status,
@@ -576,7 +701,8 @@ impl Follower {
     fn publish(&self, mirror: &Mirror, changed: Changed) {
         if changed.topics {
             self.shadows.show_change_log(mirror.shadows());
-            self.shapes
+            let _: Arc<HashMap<String, TopicShape>> = self
+                .shapes
                 .send_replace(Arc::new(mirror.kafka_topic_shapes(&self.mapping)));
         }
         if changed.groups {
@@ -591,7 +717,7 @@ impl Follower {
     fn report(&self, deleted: Vec<DeletedTopic>) {
         for topic in deleted {
             // Fails only without a receiver, and then no one keeps offsets to drop.
-            let _ = self.deletions.send(topic);
+            let _: Option<usize> = self.deletions.send(topic).ok();
         }
     }
 }
@@ -602,6 +728,15 @@ fn query(start: MetadataChangeStart) -> MetadataChangesQuery {
         groups: FOLLOWED.to_vec(),
         limit: MAX_METADATA_CHANGES_LIMIT,
         ..MetadataChangesQuery::default()
+    }
+}
+
+/// Makes the board stop following the log when the follower drops it.
+struct StopsFollowing(Arc<PermissionBoard>);
+
+impl Drop for StopsFollowing {
+    fn drop(&mut self) {
+        self.0.stop_following();
     }
 }
 
@@ -663,6 +798,7 @@ struct StreamEntry {
 #[derive(Debug)]
 struct TopicEntry {
     key: TopicKey,
+    created_at: u64,
     name: String,
     partitions: u32,
     geo: bool,
@@ -755,6 +891,7 @@ impl Mirror {
             MetadataChange::TopicCreated(topic) | MetadataChange::TopicUpdated(topic) => {
                 self.put_topic(
                     topic_key!(topic),
+                    topic.created_at,
                     &topic.name,
                     Some(topic.partitions_count),
                     geo_of(&topic.options),
@@ -798,7 +935,15 @@ impl Mirror {
                 permissions.end_sessions(user_key!(user), &user.username);
                 Changed::default()
             }
-            _ => Changed::default(),
+            MetadataChange::ConsumerGroupMemberJoined(_)
+            | MetadataChange::ConsumerGroupMemberLeft(_)
+            | MetadataChange::ConsumerGroupPartitionHandedOver(_)
+            | MetadataChange::PersonalAccessTokenCreated(_)
+            | MetadataChange::PersonalAccessTokenDeleted(_)
+            | MetadataChange::SessionRegistered(_)
+            | MetadataChange::SessionClosed(_)
+            | MetadataChange::Unknown { .. }
+            | MetadataChange::UnknownJson { .. } => Changed::default(),
         }
     }
 
@@ -818,21 +963,31 @@ impl Mirror {
                 );
             }
             MetadataCurrentItem::Topic(topic) => {
-                self.put_topic(topic_key!(topic), &topic.name, None, geo_of(&topic.options));
+                self.put_topic(
+                    topic_key!(topic),
+                    topic.created_at,
+                    &topic.name,
+                    None,
+                    geo_of(&topic.options),
+                );
             }
             MetadataCurrentItem::Partitions(partitions) => {
                 self.set_partitions(topic_key!(partitions), partitions.partitions_count);
             }
             MetadataCurrentItem::ConsumerGroup(group) => {
-                self.put_group(group_key!(group), &group.name);
+                let _: bool = self.put_group(group_key!(group), &group.name);
             }
             MetadataCurrentItem::User(user) => {
-                users.insert(
+                let _: Option<(String, UserAccess)> = users.insert(
                     user_key!(user),
                     (user.username.clone(), UserAccess::of(user)),
                 );
             }
-            _ => {}
+            MetadataCurrentItem::ConsumerGroupMember(_)
+            | MetadataCurrentItem::PersonalAccessToken(_)
+            | MetadataCurrentItem::Session(_)
+            | MetadataCurrentItem::Unknown { .. }
+            | MetadataCurrentItem::UnknownJson { .. } => {}
         }
     }
 
@@ -869,6 +1024,7 @@ impl Mirror {
                 let kafka_topic = self.kafka_topic_of(topic.key, mapping, &shadows)?;
                 let shape = TopicShape {
                     incarnation: topic.key.topic_created_op,
+                    created_at: topic.created_at,
                     partitions: topic.partitions,
                     stream_id: topic.key.stream_id,
                     topic_id: topic.key.topic_id,
@@ -969,7 +1125,7 @@ impl Mirror {
             Some((_, origin)) => known_origin = origin.take(),
             None => {}
         }
-        self.streams.insert(
+        let _: Option<StreamEntry> = self.streams.insert(
             stream_id,
             StreamEntry {
                 created_op,
@@ -990,7 +1146,7 @@ impl Mirror {
             .get(&stream_id)
             .is_some_and(|stream| stream.created_op == created_op)
         {
-            self.streams.remove(&stream_id);
+            let _: Option<StreamEntry> = self.streams.remove(&stream_id);
         }
         self.topics
             .retain(|_, topic| !topic.key.in_stream(stream_id, created_op));
@@ -998,9 +1154,16 @@ impl Mirror {
             .retain(|key, _| !key.topic.in_stream(stream_id, created_op));
     }
 
-    /// As [`Self::put_stream`], by the op that created the topic. Without `partitions`, the topic
-    /// keeps the count it had, and without `geo`, whether it was geo.
-    fn put_topic(&mut self, key: TopicKey, name: &str, partitions: Option<u32>, geo: Option<bool>) {
+    /// As [`Self::put_stream`], by the op that created the topic. Without `given_partitions`, the
+    /// topic keeps the count it had, and without `given_geo`, whether it was geo.
+    fn put_topic(
+        &mut self,
+        key: TopicKey,
+        created_at: u64,
+        name: &str,
+        given_partitions: Option<u32>,
+        given_geo: Option<bool>,
+    ) {
         let slot = (key.stream_id, key.topic_id);
         let (mut known_partitions, mut known_geo) = (0, false);
         match self
@@ -1013,13 +1176,14 @@ impl Mirror {
             Some((_, partitions, geo)) => (known_partitions, known_geo) = (partitions, geo),
             None => {}
         }
-        self.topics.insert(
+        let _: Option<TopicEntry> = self.topics.insert(
             slot,
             TopicEntry {
                 key,
+                created_at,
                 name: name.to_owned(),
-                partitions: partitions.unwrap_or(known_partitions),
-                geo: geo.unwrap_or(known_geo),
+                partitions: given_partitions.unwrap_or(known_partitions),
+                geo: given_geo.unwrap_or(known_geo),
             },
         );
     }
@@ -1039,7 +1203,7 @@ impl Mirror {
     fn drop_topic(&mut self, key: TopicKey) {
         let slot = (key.stream_id, key.topic_id);
         if self.topics.get(&slot).is_some_and(|topic| topic.key == key) {
-            self.topics.remove(&slot);
+            let _: Option<TopicEntry> = self.topics.remove(&slot);
         }
         self.groups.retain(|group, _| group.topic != key);
     }
@@ -1049,7 +1213,7 @@ impl Mirror {
         let Some(group) = kafka_group_of(name) else {
             return false;
         };
-        self.groups.insert(key, group);
+        let _: Option<String> = self.groups.insert(key, group);
         true
     }
 }
@@ -1084,6 +1248,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
 mod tests {
     use std::collections::VecDeque;
 
@@ -1509,12 +1677,13 @@ mod tests {
         );
     }
 
-    /// The coordinator log checks commits against the partition count, and tags each with the
-    /// incarnation.
+    /// A commit needs the partition count and the creation time to know its topic, and the
+    /// coordinator log tags it with the incarnation.
     #[test]
     fn given_topic_and_partition_changes_should_keep_each_kafka_topic_shape() {
         let (mut mirror, _) = seeded();
         let mut grown = topic(KAFKA, 1, 10, "orders");
+        grown.created_at = 1_700;
         grown.partitions_count = 3;
         apply_all(&mut mirror, &[MetadataChange::TopicUpdated(grown)]);
         apply_all(
@@ -1536,6 +1705,7 @@ mod tests {
             mirror.kafka_topic_shapes(&mapping()).get("orders"),
             Some(&TopicShape {
                 incarnation: 10,
+                created_at: 1_700,
                 partitions: 5,
                 stream_id: KAFKA,
                 topic_id: 1,
@@ -2221,7 +2391,9 @@ mod tests {
                 let answer = lock(&log.answers).pop_front().unwrap_or_else(|| {
                     let at = match &query.start {
                         MetadataChangeStart::After(at) => Some(*at),
-                        _ => None,
+                        MetadataChangeStart::Earliest
+                        | MetadataChangeStart::Latest
+                        | MetadataChangeStart::Current(_) => None,
                     };
                     Ok(page(MetadataChangeStatus::Ok, at))
                 });
@@ -2439,5 +2611,130 @@ mod tests {
             "the first read of the current state reports nothing"
         );
         followed.task.abort();
+    }
+
+    #[test]
+    fn given_a_current_state_read_should_count_each_earlier_revision_as_missed() {
+        let board = PermissionBoard::default();
+        board.set(ALICE, "alice", reads_nothing());
+        let before = board.revision();
+
+        board.replace(HashMap::from([(
+            ALICE,
+            ("alice".to_owned(), reads_nothing()),
+        )]));
+
+        assert!(
+            board.missed_changes_since(before),
+            "a user the read shows unchanged can hide a password change"
+        );
+        assert!(!board.missed_changes_since(board.revision()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_reads_to_the_end_of_the_log_should_follow_it() {
+        let log = FakeLog::new(vec![Ok(current(5, "kafka.cg.first-app"))]);
+        let followed = follow(&log);
+
+        sleep(FRESH_FOR * 4).await;
+
+        assert!(followed.permissions.follows());
+        followed.task.abort();
+    }
+
+    /// A node behind the position is no gap: the board misses no change, and only stops following.
+    #[tokio::test(start_paused = true)]
+    async fn given_a_node_that_stays_behind_should_stop_following_once_the_last_full_read_is_old() {
+        let mut answers: Vec<Answer> =
+            vec![Ok(current(5, "kafka.cg.first-app")), Ok(changes(5, vec![]))];
+        answers.extend((0..40).map(|_| Ok(page(MetadataChangeStatus::Behind, Some(cursor(5))))));
+        let log = FakeLog::new(answers);
+        let followed = follow(&log);
+
+        sleep(FOLLOW_INTERVAL * 4).await;
+        let following = followed.permissions.follows();
+        let before = followed.permissions.revision();
+        sleep(FRESH_FOR).await;
+
+        assert!(following, "the read to the end started a second ago");
+        assert!(
+            !followed.permissions.follows(),
+            "only reads behind the position since"
+        );
+        assert!(!followed.permissions.missed_changes_since(before));
+        followed.task.abort();
+    }
+
+    /// Reads that time out are no gap either: the board misses no change, and only stops following.
+    #[tokio::test(start_paused = true)]
+    async fn given_reads_that_time_out_should_stop_following_once_the_last_full_read_is_old() {
+        let mut answers: Vec<Answer> =
+            vec![Ok(current(5, "kafka.cg.first-app")), Ok(changes(5, vec![]))];
+        answers.extend((0..40).map(|_| Err(BridgeError::Timeout)));
+        let log = FakeLog::new(answers);
+        let followed = follow(&log);
+
+        sleep(FOLLOW_INTERVAL * 4).await;
+        let following = followed.permissions.follows();
+        let before = followed.permissions.revision();
+        sleep(FRESH_FOR).await;
+
+        assert!(following, "the read to the end started a second ago");
+        assert!(
+            !followed.permissions.follows(),
+            "only reads that timed out since"
+        );
+        assert!(!followed.permissions.missed_changes_since(before));
+        followed.task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_an_expired_position_should_stop_following_until_it_read_the_current_state_again()
+    {
+        let log = FakeLog::new(vec![
+            Ok(current(5, "kafka.cg.first-app")),
+            Ok(changes(5, vec![])),
+            Ok(page(MetadataChangeStatus::Expired, None)),
+            Ok(current(50, "kafka.cg.first-app")),
+        ]);
+        let followed = follow(&log);
+        sleep(FOLLOW_INTERVAL / 2).await;
+        let before = followed.permissions.revision();
+        let following = followed.permissions.follows();
+
+        sleep(FOLLOW_INTERVAL).await;
+        let in_the_gap = followed.permissions.follows();
+        let missed_in_the_gap = followed.permissions.missed_changes_since(before);
+        sleep(FOLLOW_INTERVAL).await;
+
+        assert!(following);
+        assert!(!in_the_gap, "the board misses the changes of the gap");
+        assert!(
+            missed_in_the_gap,
+            "the gap counts before a read of the current state, which can fail"
+        );
+        assert!(followed.permissions.follows());
+        assert!(followed.permissions.missed_changes_since(before));
+        followed.task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_follower_that_stops_should_stop_following_at_once() {
+        let log = FakeLog::new(vec![Ok(current(5, "kafka.cg.first-app"))]);
+        let followed = follow(&log);
+        sleep(FOLLOW_INTERVAL / 2).await;
+        let following = followed.permissions.follows();
+        let before = followed.permissions.revision();
+
+        followed.task.abort();
+        let stopped = followed.task.await;
+
+        assert!(following);
+        assert!(stopped.is_err_and(|error| error.is_cancelled()));
+        assert!(!followed.permissions.follows());
+        assert!(
+            followed.permissions.missed_changes_since(before),
+            "no read of the current state follows, and the board misses every change from now on"
+        );
     }
 }
