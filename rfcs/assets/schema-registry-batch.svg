@@ -19,22 +19,22 @@
     .selected { stroke:#ae480c; stroke-width:3.5; marker-end:url(#active) }
     .moving { opacity:0; fill:#b44509; stroke:#fff; stroke-width:2 }
     @media (prefers-reduced-motion: no-preference) {
-      .example .moving { animation: batch 4.8s linear }
-      .example #reject .box { animation: stop 4.8s ease-out }
+      .example .moving { animation: batch 7s linear infinite }
+      .example #reject .box { animation: stop 7s ease-out infinite }
     }
     @keyframes batch {
-      0%, 23%, 28%, 56%, 63%, 91% { opacity:0 }
-      3%, 19%, 32%, 52%, 67%, 87% { opacity:1 }
+      0%, 16%, 20%, 39%, 44%, 64% { opacity:0 }
+      2%, 13%, 22%, 36%, 47%, 61% { opacity:1 }
       0% { transform:translate(182px,85px) }
-      23% { transform:translate(252px,85px) }
-      28% { transform:translate(342px,130px) }
-      56% { transform:translate(342px,214px) }
-      63% { transform:translate(432px,258px) }
-      91%, 100% { transform:translate(536px,258px) }
+      16% { transform:translate(252px,85px) }
+      20% { transform:translate(342px,130px) }
+      39% { transform:translate(342px,214px) }
+      44% { transform:translate(432px,258px) }
+      64%, 70%, 100% { transform:translate(536px,258px) }
     }
     @keyframes stop {
-      0%, 87%, 100% { fill:#ffebeb }
-      93% { fill:#f5b9ba }
+      0%, 61%, 70%, 100% { fill:#ffebeb }
+      65% { fill:#f5b9ba }
     }
   </style>
   <defs>

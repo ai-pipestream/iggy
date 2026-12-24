@@ -8,22 +8,22 @@
     .value { font:bold 19px monospace; fill:#08665f }
     .packet { opacity:0; fill:#b44509; stroke:white; stroke-width:2 }
     @media (prefers-reduced-motion: no-preference) {
-      .first .packet { animation: read 2.3s ease-in-out }
-      .second .packet { animation: read 2.3s ease-in-out 2.4s }
-      .first .result { animation: resolve 2.3s ease-out }
-      .second .result { animation: resolve 2.3s ease-out 2.4s }
+      .first .packet { animation: read 7s ease-in-out infinite }
+      .second .packet { animation: read 7s ease-in-out 2.4s infinite }
+      .first .result { animation: resolve 7s ease-out infinite }
+      .second .result { animation: resolve 7s ease-out 2.4s infinite }
     }
     @keyframes read {
-      0%, 31%, 44%, 76%, 100% { opacity:0 }
-      6%, 25%, 50%, 70% { opacity:1 }
+      0%, 10%, 14%, 25%, 100% { opacity:0 }
+      2%, 8%, 16%, 23% { opacity:1 }
       0% { transform:translateX(0) }
-      31% { transform:translateX(90px) }
-      44% { transform:translateX(320px) }
-      76%,100% { transform:translateX(408px) }
+      10% { transform:translateX(90px) }
+      14% { transform:translateX(320px) }
+      25%, 100% { transform:translateX(408px) }
     }
     @keyframes resolve {
-      0%, 68%, 100% { fill:white }
-      78%, 94% { fill:#bceadd }
+      0%, 22%, 33%, 100% { fill:white }
+      26%, 31% { fill:#bceadd }
     }
   </style>
   <rect width="900" height="263" rx="16" fill="#f5f8fb"/>

@@ -7,20 +7,20 @@
     .row { font-weight:bold; text-anchor:start }
     .cursor { opacity:0 }
     @media (prefers-reduced-motion: no-preference) {
-      .cursor { animation: time 4.9s linear }
-      .check { animation: check 4.9s ease-in-out }
+      .cursor { animation: time 7s linear infinite }
+      .check { animation: check 7s ease-in-out infinite }
     }
     @keyframes time {
-      0%, 100% { opacity:0 }
-      4%, 92% { opacity:1 }
+      0%, 70%, 100% { opacity:0 }
+      3%, 64% { opacity:1 }
       0% { transform:translateX(0) }
-      31%, 39% { transform:translateX(216px) }
-      72%, 82% { transform:translateX(440px) }
-      100% { transform:translateX(655px) }
+      22%, 27% { transform:translateX(216px) }
+      50%, 57% { transform:translateX(440px) }
+      70%, 100% { transform:translateX(655px) }
     }
     @keyframes check {
-      0%, 71%, 100% { fill:white }
-      80%, 94% { fill:#ffebd4 }
+      0%, 50%, 70%, 100% { fill:white }
+      56%, 66% { fill:#ffebd4 }
     }
   </style>
   <rect width="900" height="290" rx="16" fill="#f5f8fb"/>

@@ -9,27 +9,27 @@
     .subject { font: bold 19px monospace }
     .cursor { opacity: 0 }
     @media (prefers-reduced-motion: no-preference) {
-      .cursor { animation: read 4.9s ease-in-out }
-      .old .schema { animation: first 4.9s ease-in-out }
-      .new .schema { animation: second 4.9s ease-in-out }
+      .cursor { animation: read 7s ease-in-out infinite }
+      .old .schema { animation: first 7s ease-in-out infinite }
+      .new .schema { animation: second 7s ease-in-out infinite }
     }
     @keyframes read {
-      0%, 100% { opacity: 0 }
-      3%, 95% { opacity: 1 }
-      0%, 13% { transform: translateX(0) }
-      17%, 29% { transform: translateX(130px) }
-      33%, 45% { transform: translateX(260px) }
-      51%, 63% { transform: translateX(430px) }
-      67%, 79% { transform: translateX(560px) }
-      83%, 100% { transform: translateX(690px) }
+      0%, 70%, 100% { opacity: 0 }
+      2%, 67% { opacity: 1 }
+      0%, 9% { transform: translateX(0) }
+      12%, 20% { transform: translateX(130px) }
+      23%, 32% { transform: translateX(260px) }
+      36%, 44% { transform: translateX(430px) }
+      47%, 55% { transform: translateX(560px) }
+      58%, 70%, 100% { transform: translateX(690px) }
     }
     @keyframes first {
-      0%, 49%, 100% { fill: white }
-      4%, 45% { fill: #ffebd4 }
+      0%, 34%, 70%, 100% { fill: white }
+      3%, 32% { fill: #ffebd4 }
     }
     @keyframes second {
-      0%, 47%, 100% { fill: white }
-      51%, 95% { fill: #dff5f0 }
+      0%, 33%, 70%, 100% { fill: white }
+      36%, 67% { fill: #dff5f0 }
     }
   </style>
   <rect width="900" height="302" rx="16" fill="#f6f9fc"/>

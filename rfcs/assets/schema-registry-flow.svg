@@ -8,36 +8,38 @@
     .packet { font: bold 17px monospace; fill: #903306 }
     .signal { opacity: 0; fill: #08756b; stroke: white; stroke-width: 2 }
     @media (prefers-reduced-motion: no-preference) {
-      .register { animation: register 4.9s linear }
-      .fetch { animation: fetch 4.9s linear }
-      .send { animation: send 4.9s ease-in-out }
-      .poll { animation: poll 4.9s ease-in-out }
+      .register { animation: register 7s linear infinite }
+      .fetch { animation: fetch 7s linear infinite }
+      .send { animation: send 7s ease-in-out infinite }
+      .poll { animation: poll 7s ease-in-out infinite }
     }
     @keyframes register {
-      0%, 18%, 100% { opacity: 0; transform: translate(0, 0) }
-      1%, 17% { opacity: 1 }
-      3%, 15% { transform: translate(0, -86px) }
-      8%, 10% { transform: translate(180px, -86px) }
+      0%, 13%, 70%, 100% { opacity: 0; transform: translate(0, 0) }
+      1%, 12% { opacity: 1 }
+      2%, 11% { transform: translate(0, -86px) }
+      6%, 7% { transform: translate(180px, -86px) }
     }
     @keyframes fetch {
-      49%, 67% { opacity: 0; transform: translate(0, 0) }
-      50%, 66% { opacity: 1 }
-      52%, 64% { transform: translate(0, -86px) }
-      57%, 59% { transform: translate(-180px, -86px) }
+      34%, 47% { opacity: 0; transform: translate(0, 0) }
+      35%, 46% { opacity: 1 }
+      36%, 45% { transform: translate(0, -86px) }
+      40%, 41% { transform: translate(-180px, -86px) }
     }
     @keyframes send {
-      0%, 18%, 33%, 63%, 78%, 95% { opacity: 0 }
-      18%, 63% { transform: translateX(-34px) }
-      22%, 29%, 67%, 74%, 100% { opacity: 1 }
-      33%, 78% { transform: translateX(34px) }
-      95%, 100% { transform: translateX(0) }
+      0%, 70%, 100% { opacity: 1 }
+      3%, 13%, 23%, 44%, 55%, 67% { opacity: 0 }
+      13%, 44% { transform: translateX(-34px) }
+      15%, 20%, 47%, 52% { opacity: 1 }
+      23%, 55% { transform: translateX(34px) }
+      0%, 3%, 67%, 100% { transform: translateX(0) }
     }
     @keyframes poll {
-      0%, 34%, 49%, 79%, 94%, 95% { opacity: 0 }
-      34%, 79% { transform: translateX(-34px) }
-      38%, 45%, 83%, 90%, 100% { opacity: 1 }
-      49%, 94% { transform: translateX(34px) }
-      95%, 100% { transform: translateX(0) }
+      0%, 70%, 100% { opacity: 1 }
+      3%, 24%, 34%, 55%, 66%, 67% { opacity: 0 }
+      24%, 55% { transform: translateX(-34px) }
+      27%, 32%, 58%, 63% { opacity: 1 }
+      34%, 66% { transform: translateX(34px) }
+      0%, 3%, 67%, 100% { transform: translateX(0) }
     }
   </style>
 

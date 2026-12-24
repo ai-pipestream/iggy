@@ -7,27 +7,35 @@
     .packet { opacity:0; fill:#b44509; stroke:white; stroke-width:2 }
     .reply { fill:#08665f }
     @media (prefers-reduced-motion: no-preference) {
-      .send { animation: across 1.15s ease-in-out }
-      .lost { animation: drop .65s ease-in-out 1.15s }
-      .change { animation: bind .8s ease-in-out 1.8s }
-      .retry { animation: across 1.15s ease-in-out 2.6s }
-      .reply { animation: across 1.15s ease-in-out 3.75s reverse }
+      .send { animation: across 7s ease-in-out infinite }
+      .lost { animation: drop 7s ease-in-out 1.15s infinite }
+      .change { animation: bind 7s ease-in-out 1.8s infinite }
+      .retry { animation: across 7s ease-in-out 2.6s infinite }
+      .reply { animation: back 7s ease-in-out 3.75s infinite }
     }
     @keyframes across {
-      0%, 100% { opacity:0 }
-      7%, 93% { opacity:1 }
+      0%, 16%, 100% { opacity:0 }
+      1%, 15% { opacity:1 }
       0% { transform:translateX(0) }
-      43%, 57% { transform:translateX(340px) }
-      100% { transform:translateX(680px) }
+      7%, 9% { transform:translateX(340px) }
+      16%, 100% { transform:translateX(680px) }
     }
     @keyframes drop {
-      0%, 100% { opacity:0 }
-      15%, 80% { opacity:1 }
-      100% { transform:translateX(-185px) }
+      0%, 9%, 100% { opacity:0 }
+      1%, 7% { opacity:1 }
+      0% { transform:translateX(0) }
+      9%, 100% { transform:translateX(-185px) }
     }
     @keyframes bind {
-      0%, 100% { fill:#e4eef7 }
-      50% { fill:#a8cbe1 }
+      0%, 11%, 100% { fill:#e4eef7 }
+      6% { fill:#a8cbe1 }
+    }
+    @keyframes back {
+      0%, 16%, 100% { opacity:0 }
+      1%, 15% { opacity:1 }
+      0% { transform:translateX(680px) }
+      7%, 9% { transform:translateX(340px) }
+      16%, 100% { transform:translateX(0) }
     }
   </style>
   <rect width="900" height="362" rx="16" fill="#f5f8fb"/>
