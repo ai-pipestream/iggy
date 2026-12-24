@@ -6,72 +6,50 @@
 
 ## Summary
 
-This proposal adds an embedded schema registry to Iggy. Producers register Avro and Protobuf schemas under a
-subject. Iggy checks each new version for compatibility. A message carries a schema id in four reserved header
-bytes. Consumers use that id to fetch the writer schema, even after a topic changes subjects.
-A topic owner can require valid ids and optionally ask Iggy to check payloads. The Rust SDK uses its existing
-connection. Kafka clients use a subset of the Schema Registry HTTP API and the Kafka gateway.
+This proposal adds an embedded schema registry to Iggy. Iggy checks Avro and Protobuf compatibility at registration. A four-byte schema id in the header lets readers fetch the writer schema after a topic changes subjects. Bound topics check ids by default and can also validate payloads. The Rust SDK reuses its connection. Kafka clients use the gateway and a subset of the Schema Registry HTTP API.
 
 ## Motivation
 
-An orders team adds a required field to an Avro record. New consumers can read today's orders but fail when
-they replay yesterday's messages. A compatibility check at registration can catch this before deployment.
-When the team shares a Protobuf type such as `Money` with the billing team, each schema needs a stable reference
-to the exact version it uses.
+An orders team adds a required field to an Avro record. New consumers can read today's orders but fail when they replay yesterday's messages. A compatibility check at registration can catch this before deployment. When the team shares a Protobuf type such as `Money` with the billing team, each schema needs a stable reference to the exact version it uses.
 
-A team that moves producers from Kafka to Iggy also needs existing consumers to read new data. The gateway can
-translate the schema id at the boundary. Native clients need no separate registry service. Keeping the registry
-in Iggy also lets a partition check ids locally and lets Iggy protect the schemas needed for replay.
+A team that moves producers from Kafka to Iggy also needs existing consumers to read new data. The gateway can translate the schema id at the boundary. Native clients need no separate registry service. Keeping the registry in Iggy also lets a partition check ids locally and lets Iggy protect the schemas needed for replay.
 
 ## Guide-level explanation
 
 ### Subjects, versions, and schema ids
 
-A subject owns a line of schema versions. Suppose the Avro `Order` schema is the first version registered under
-`orders-value` and the registry returns id 42. If the reply is lost, the producer can submit the same request again.
-It gets 42 back and the subject still has one version.
+![A producer registers Order and sends messages with id 42. The partition checks the id locally. The consumer fetches the schema on a cache miss.](assets/schema-registry-flow.svg)
 
-If the team adds `currency` with a default, the registry accepts the new schema as version 2. If this schema is new
-to the registry, it gets a new id, say 43. Yesterday's orders still carry 42. Consumers can cache both schemas by id.
-Another subject that registers the same canonical schemas gets its own version history and uses the same global ids.
+A subject owns a line of schema versions. Suppose the Avro `Order` schema is the first version registered under `orders-value` and the registry returns id 42. If the reply is lost, the producer can submit the same request again. It gets 42 back and the subject still has one version.
+
+If the team adds `currency` with a default, the registry accepts the new schema as version 2. If this schema is new to the registry, it gets a new id, say 43. Yesterday's orders still carry 42. Consumers can cache both schemas by id. Another subject that registers the same canonical schemas gets its own version history and uses the same global ids.
 
 ### Registering and reading back
 
-A producer with management permission registers its first Avro schema with this request.
+A producer with management permission sends `POST /schema-registry/subjects/orders-value/versions` with two fields in the JSON body. The `schema` field holds the Avro definition as a JSON string.
 
-```text
-POST /schema-registry/subjects/orders-value/versions
-{
-  "schemaType": "AVRO",
-  "schema": "{\"type\":\"record\",\"name\":\"Order\",\"fields\":[{\"name\":\"id\",\"type\":\"long\"}]}"
-}
-```
+| Field | JSON value |
+| --- | --- |
+| `schemaType` | `"AVRO"` |
+| `schema` | `"{\"type\":\"record\",\"name\":\"Order\",\"fields\":[{\"name\":\"id\",\"type\":\"long\"}]}"` |
 
-In this example the response is `{"id":42}`. A consumer reading an order with that id fetches its writer schema with
-`GET /schema-registry/schemas/ids/42`, even after version 2 becomes the latest version under `orders-value`. Registering
-a schema is a management operation, so a producer that can only send messages cannot register one by itself. With
-auto-registration disabled, it can look up schemas already registered under the topic's subject and fetch their pinned
-imports. The Rust SDK makes the same register, lookup and fetch calls as [binary commands](#binary-registry-commands) on
-the connection it already has.
+In this example the response is `{"id":42}`. A consumer reading an order with that id fetches its writer schema with `GET /schema-registry/schemas/ids/42`, even after version 2 becomes the latest version under `orders-value`.
+
+Registering a schema is a management operation, so a producer that can only send messages cannot register one by itself. With auto-registration disabled, it can look up schemas already registered under the topic's subject and fetch their pinned imports. The Rust SDK makes the same register, lookup and fetch calls as [binary commands](#binary-registry-commands) on the connection it already has.
 
 ### Compatibility rules and errors
 
-Each subject carries a compatibility rule. The default rule is `BACKWARD`, which means consumers using the new schema
-must still read data written with the previous one. Subjects can choose another rule, and a global default covers
-subjects without an override. A failed registration stores nothing.
+Each subject carries a compatibility rule. The default rule is `BACKWARD`, which means consumers using the new schema must still read data written with the previous one. Subjects can choose another rule, and a global default covers subjects without an override. A failed registration stores nothing.
 
-Suppose the team adds a required Avro `currency` field without a default. Yesterday's orders have no value for it.
-Under `BACKWARD`, registration returns HTTP 409 with an `error_code` and a `message` explaining the
-incompatibility. The team can test the change without registering it and request details with `verbose=true`.
+Suppose the team adds a required Avro `currency` field without a default. Yesterday's orders have no value for it. Under `BACKWARD`, registration returns HTTP 409 with an `error_code` and a `message` explaining the incompatibility. The team can test the change without registering it and request details with `verbose=true`.
 
 ### What happens when a topic changes subjects
 
-The owner enables `message_schema_ids` and binds the topic to `orders-value` with `schema_subject`.
-By default, Iggy checks that each id belongs to that subject. The owner can also set `schema_validation` to
-`payload` to check that each value decodes. One invalid message rejects the batch.
+![An authorized reader replays a partition in offset order, fetching writer 42 for earlier orders and writer 81 for messages after the change.](assets/schema-registry-replay.svg)
 
-Suppose the owner switches to `purchases-value` before registering version 2. The old subject has only
-id 42. The new subject has only id 81.
+The owner enables `message_schema_ids` and binds the topic to `orders-value` with `schema_subject`. By default, Iggy checks that each id belongs to that subject. The owner can also set `schema_validation` to `payload` to check that each value decodes. One invalid message rejects the batch.
+
+Suppose the owner switches to `purchases-value` before registering version 2. The old subject has only id 42. The new subject has only id 81.
 
 | Topic state | Ids accepted for new writes in this example | What a reader with an empty cache can fetch |
 | --- | --- | --- |
@@ -79,54 +57,37 @@ id 42. The new subject has only id 81.
 | After the change, with old orders still present | 81 | Both writers and their pinned imports once both occur in the log |
 | After the last old order expires | 81 | The topic no longer needs to protect 42 once Iggy can prove it is unused |
 
-The change controls new writes. A reader with permission to replay the topic can still decode the earlier orders.
-Revoking that permission still stops new lookups through the topic. A schema id alone grants no access.
+The change controls new writes. A reader with permission to replay the topic can still decode the earlier orders. Revoking that permission still stops new lookups through the topic. A schema id alone grants no access.
 
 ### Message bytes
 
-Iggy reserves eight bytes in each message header. The first four carry the id in little-endian order.
-Zero means no schema. The last four stay zero. Kafka clients use the numeric id in the
-[Confluent value prefix][wire-format]. For id 57 and the first message in a Protobuf file, the same value looks
-like this on either side of the gateway.
+On a bound topic, the Kafka gateway moves the schema id from the [Confluent value prefix][wire-format] into the Iggy message header. For example, consider id 57 and the first top-level message in a Protobuf file.
 
-```text
-Kafka value    00 00 00 00 39 | 00 | encoded message
-Iggy header       39 00 00 00 | 00 00 00 00    (last eight bytes)
-Iggy payload                    00 | encoded message
-```
+| Location | Bytes in hexadecimal | Meaning |
+| --- | --- | --- |
+| Kafka value prefix | `00 00 00 00 39` | Magic byte followed by id 57 in big-endian order |
+| Iggy frame, bytes 40–43 | `39 00 00 00` | Id 57 in little-endian order |
+| Iggy frame, bytes 44–47 | `00 00 00 00` | Reserved bytes remain zero |
+| Protobuf payload on both sides | `00` followed by the encoded message | The index selects the first top-level message |
 
-On produce the gateway drops the magic byte and converts the id to little-endian. Fetch reverses the change.
-The next `00` selects the first message in the file. It stays in the payload. Avro records have no such selector.
+On produce, the gateway removes the five-byte prefix. On fetch, it reconstructs the prefix from the id. The Protobuf index stays in the payload. Avro records have no such index. An Iggy header with id zero indicates no schema.
 
 ## Reference-level explanation
 
 ### Registry records
 
-A subject owns a numbered history and a compatibility setting. A version stores its submitted text,
-schema id, resolved references, commit position and deletion state. A global id identifies one immutable
-writer schema. Equivalent schemas can share an id across subjects. Import can preserve multiple ids for the
-same schema. Caches must distinguish registries because the same number can mean different things elsewhere.
+A subject owns a numbered history and a compatibility setting. A version stores its submitted text, schema id, resolved references, commit position and deletion state. A global id identifies one immutable writer schema. Equivalent schemas can share an id across subjects. Import can preserve multiple ids for the same schema. Caches must distinguish registries because the same number can mean different things elsewhere.
 
-A reference pins a name, subject, version and resolved id. For example, `order.proto` can import
-`common/money.proto` from version 3 of `payments-types`. Version 4 does not change that order.
-Resolve all imports before registration. Reject missing versions, conflicting definitions, ambiguous pins
-and cycles between registered files. Recursion inside a schema follows the format's own rules.
-Bundled Protobuf well-known types apply only when the request supplies no explicit pin.
+A reference pins a name, subject, version and resolved id. For example, `order.proto` can import `common/money.proto` from version 3 of `payments-types`. Version 4 does not change that order. Resolve all imports before registration. Reject missing versions, conflicting definitions, ambiguous pins and cycles between registered files. Recursion inside a schema follows the format's own rules. Bundled Protobuf well-known types apply only when the request supplies no explicit pin.
 
-Use a fingerprint to find candidates, then compare the schema type, canonicalization version, canonical
-bytes and sorted resolved pins before sharing an id. Preserve existing ids across algorithm upgrades.
-If an upgrade yields conflicting identities, fail the lookup explicitly.
+Use a fingerprint to find candidates, then compare the schema type, canonicalization version, canonical bytes and sorted resolved pins before sharing an id. Preserve existing ids across algorithm upgrades. If an upgrade yields conflicting identities, fail the lookup explicitly.
 
-- Protobuf uses resolved descriptors. Ignore comments and the synthetic root filename. Preserve options and
-  declaration order because message indexes select types by position. Sort imports and remap their indexes.
-- Avro uses deterministic JSON with qualified names. Preserve field order, union order, defaults, aliases,
-  documentation, logical types and custom properties. Avro Parsing Canonical Form drops information we need.
+- Protobuf uses resolved descriptors. Ignore comments and the synthetic root filename. Preserve options and declaration order because message indexes select types by position. Sort imports and remap their indexes.
+- Avro uses deterministic JSON with qualified names. Preserve field order, union order, defaults, aliases, documentation, logical types and custom properties. Avro Parsing Canonical Form drops information we need.
 
-Iggy proposes semantic matching by default. A strict subject also compares submitted bytes. A comment edit
-can then create another Protobuf version with the same id. A request with `normalize=true` selects semantic
-matching. Otherwise the subject setting applies. Retrying a registration that matches an active version
-returns its id without another version. If several versions match, the proposal prefers the latest matching
-active version in that subject. An exact version read always returns its submitted text.
+Iggy proposes semantic matching by default. A strict subject also compares submitted bytes. A comment edit can then create another Protobuf version with the same id. A request with `normalize=true` selects semantic matching. Otherwise the subject setting applies.
+
+Retrying a registration that matches an active version returns its id without another version. If several versions match, the proposal prefers the latest matching active version in that subject. An exact version read always returns its submitted text.
 
 ### Compatibility checks
 
@@ -139,31 +100,17 @@ The initial global default is `BACKWARD`. A subject can override it. The propose
 | `FORWARD` | The previous reader can read the new writer |
 | `FULL` | Both directions |
 
-The `_TRANSITIVE` variants of the last three compare against every earlier active version. The ordinary
-levels compare against the latest active version. Test Avro resolution and Protobuf evolution against a
-versioned corpus of compatible and incompatible pairs, including changes to pinned types.
+The `_TRANSITIVE` variants of the last three compare against every earlier active version. The ordinary levels compare against the latest active version. Test Avro resolution and Protobuf evolution against a versioned corpus of compatible and incompatible pairs, including changes to pinned types.
 
-Soft deletion removes a version from future comparisons. The proposed id check still admits its id while
-the subject is bound, so existing producers can continue. This can leave an old producer outside the
-compatibility check. Replay guarantees access to the original writer schema. It cannot guarantee that an
-arbitrary new reader understands all historical data.
+Soft deletion removes a version from future comparisons. The proposed id check still admits its id while the subject is bound, so existing producers can continue. This can leave an old producer outside the compatibility check. Replay guarantees access to the original writer schema. It cannot guarantee that an arbitrary new reader understands all historical data.
 
 ### Id allocation and import
 
-Ids and versions range from 1 to 2^31 - 1. Automatic allocation takes the next free id and skips retired ids.
-An explicit id raises the high-water mark when necessary without advancing the automatic allocator.
-Reject an id that was retired or assigned to another schema. Fail on exhaustion without wrapping.
+Ids and versions range from 1 to 2^31 - 1. Automatic allocation takes the next free id and skips retired ids. An explicit id raises the high-water mark when necessary without advancing the automatic allocator. Reject an id that was retired or assigned to another schema. Fail on exhaustion without wrapping.
 
-`READONLY` prohibits changes to schema data. Entering `IMPORT` requires an empty subject or, for a global
-import, an empty registry. Import dependencies first. Preserve supplied ids and version numbers and check
-schema validity and pins, skipping evolution checks. Repeating an identical import is safe. Reject conflicts
-with a stored version. Distinct imported ids can reference one canonical record. For a new subject without
-an explicit id, reuse the lowest live id for that identity.
+`READONLY` prohibits changes to schema data. Entering `IMPORT` requires an empty subject or, for a global import, an empty registry. Import dependencies first. Preserve supplied ids and version numbers and check schema validity and pins, skipping evolution checks. Repeating an identical import is safe. Reject conflicts with a stored version. Distinct imported ids can reference one canonical record. For a new subject without an explicit id, reuse the lowest live id for that identity.
 
-An optional client id in `READWRITE` is an Iggy extension. Normal compatibility checks still apply and Iggy
-assigns the version. Reject a conflicting id for an existing match in that subject. The permission
-to reserve a global id remains open.
-Two independent registries can assign the same id to different schemas. Copying ids cannot resolve that conflict.
+An optional client id in `READWRITE` is an Iggy extension. Normal compatibility checks still apply and Iggy assigns the version. Reject a conflicting id for an existing match in that subject. The permission to reserve a global id remains open. Two independent registries can assign the same id to different schemas. Copying ids cannot resolve that conflict.
 
 ### Topic options and batch admission
 
@@ -174,73 +121,36 @@ Two independent registries can assign the same id to different schemas. Copying 
 | Also set `schema_subject` | Require membership in that subject, except for Kafka tombstones |
 | Also set `schema_validation=payload` | Require membership and check that the payload decodes |
 
-The three options are critical. A node that cannot enforce them refuses the topic. A binding requires
-`message_schema_ids`. The flag stays set because retained frames can contain ids. Validation requires a
-binding, defaults to `id` and clears on unbind. Ids from unbound writes have no implied association with
-Iggy's registry. Operators must preserve their source registry and avoid conflicting id spaces when they
-later bind a topic.
+The three options are critical. A node that cannot enforce them refuses the topic. A binding requires `message_schema_ids`. The flag stays set because retained frames can contain ids. Validation requires a binding, defaults to `id` and clears on unbind. Ids from unbound writes have no implied association with Iggy's registry. Operators must preserve their source registry and avoid conflicting id spaces when they later bind a topic.
 
-Publish one immutable view per topic on the owner shard. It contains the options, their revision and a
-shared set of ids accepted by the subject. A sorted array and a cache of the last id are sufficient to try
-first. The normal id check requires no network call, allocation per message or payload decode. A topic with
-no ids and no binding can skip the check after structural and checksum validation.
+Publish one immutable view per topic on the owner shard. It contains the options, their revision and a shared set of ids accepted by the subject. A sorted array and a cache of the last id are sufficient to try first. The normal id check requires no network call, allocation per message or payload decode. A topic with no ids and no binding can skip the check after structural and checksum validation.
 
-Check authorization and partition identity first. Honor a retained result for a committed retry before
-applying the current schema policy. Preserve the existing producer sequence and epoch checks.
-The partition primary checks the entire batch before it assigns offsets. Mixed valid ids are allowed.
-A rejection consumes neither offsets nor producer sequence numbers. Check the current policy again when a
-queued request advances. Validate before object storage upload and check the revision again at prepare.
-If it changed, retry without referencing the uploaded object. Preserve all eight bytes through server
-encryption and decryption. Any check that needs plaintext runs before encryption and its result is valid
-only for the same policy revision.
+Check authorization and partition identity first. Honor a retained result for a committed retry before applying the current schema policy. Preserve the existing producer sequence and epoch checks. The partition primary checks the entire batch before it assigns offsets. Mixed valid ids are allowed. A rejection consumes neither offsets nor producer sequence numbers.
 
-The proposed binary errors retain the existing empty response body. Return `SchemaIdNotAllowed` for a
-disabled or out-of-range id, `MissingSchemaId` for a required id, `InvalidSchemaId` for confirmed
-nonmembership and `InvalidSchemaPayload` for a decode failure. Log a bounded sample of positions and ids
-with the request id, without payloads. This leaves producers without per-message diagnostics.
+Check the current policy again when a queued request advances. Validate before object storage upload and check the revision again at prepare. If it changed, retry without referencing the uploaded object. Preserve all eight bytes through server encryption and decryption. Any check that needs plaintext runs before encryption and its result is valid only for the same policy revision.
+
+The proposed binary errors retain the existing empty response body. Return `SchemaIdNotAllowed` for a disabled or out-of-range id, `MissingSchemaId` for a required id, `InvalidSchemaId` for confirmed nonmembership and `InvalidSchemaPayload` for a decode failure. Log a bounded sample of positions and ids with the request id, without payloads. This leaves producers without per-message diagnostics.
 
 #### Changes in flight
 
-The metadata group orders policy changes. Acknowledge a change only after every partition commits a
-minimum required revision. A new partition starts with the topic's current revision. A new metadata
-primary resumes incomplete changes. If one partition lacks a quorum, the caller can time out after the
-metadata commit. A retry of the same change waits for completion.
+The metadata group orders policy changes. Acknowledge a change only after every partition commits a minimum required revision. A new partition starts with the topic's current revision. A new metadata primary resumes incomplete changes. If one partition lacks a quorum, the caller can time out after the metadata commit. A retry of the same change waits for completion.
 
-Before prepare, the owner checks the request's metadata watermark and its own applied policy against the
-partition's requirements. Repeat the checks at queue promotion and on completion of deferred polls.
-After acknowledgment no fresh append can use the old policy. During the transition partitions can switch
-at different offsets. Preserve both sets of replay obligations until every old write is accounted for.
+Before prepare, the owner checks the request's metadata watermark and its own applied policy against the partition's requirements. Repeat the checks at queue promotion and on completion of deferred polls. After acknowledgment no fresh append can use the old policy. During the transition partitions can switch at different offsets. Preserve both sets of replay obligations until every old write is accounted for.
 
-An unknown id can reflect a slow replica. On a miss, confirm a committed metadata position with the
-current primary and a quorum after the miss. Wait for at least that position and any `minimum_metadata_op`
-on the request, then recheck. This rule also applies before a definitive missing schema, subject or version
-response. A freshness lease alone cannot prove absence. Lists and `latest` can reflect local applied state
-subject to the caller's minimum position.
+An unknown id can reflect a slow replica. On a miss, confirm a committed metadata position with the current primary and a quorum after the miss. Wait for at least that position and any `minimum_metadata_op` on the request, then recheck. This rule also applies before a definitive missing schema, subject or version response. A freshness lease alone cannot prove absence. Lists and `latest` can reflect local applied state subject to the caller's minimum position.
 
-Track how far metadata has been processed separately from the last change to the topic's policy. An
-unrelated metadata operation advances progress without changing the policy. A pending descriptor build
-must hold back progress for the affected view. If the policy changes during a recheck, the view lags or
-confirmation times out, return `SchemaMetadataPending`. Bound and share confirmation work across misses.
-The connection can wait outside partition admission. The SDK retries the same batch with its original
-sequence and backoff. Only a confirmed miss under the same policy yields `InvalidSchemaId`.
+Track how far metadata has been processed separately from the last change to the topic's policy. An unrelated metadata operation advances progress without changing the policy. A pending descriptor build must hold back progress for the affected view.
+
+If the policy changes during a recheck, the view lags or confirmation times out, return `SchemaMetadataPending`. Bound and share confirmation work across misses. The connection can wait outside partition admission. The SDK retries the same batch with its original sequence and backoff. Only a confirmed miss under the same policy yields `InvalidSchemaId`.
 
 #### Optional payload validation
 
-The first release proposes an opt-in decode check. Compile and share immutable schemas off the partition
-threads. Publish an id to a validating view only when its schema and imports are ready. The primary walks
-the bytes once without constructing a decoded object.
+The first release proposes an opt-in decode check. Compile and share immutable schemas off the partition threads. Publish an id to a validating view only when its schema and imports are ready. The primary walks the bytes once without constructing a decoded object.
 
-- Avro requires one complete datum with valid lengths, union indexes, block counts and strings. Reject
-  trailing bytes. Check logical types as their underlying types. The top-level `bytes` exception for Java
-  clients needs an explicit encoding choice before claiming support.
-- Protobuf requires a valid message-index path, complete tags and lengths, legal wire types for known
-  fields, valid nested messages and required fields. Allow well-formed unknown fields. The path `[1, 0]`
-  selects the first nested message of the second top-level type and encodes as `04 02 00`.
+- Avro requires one complete datum with valid lengths, union indexes, block counts and strings. Reject trailing bytes. Check logical types as their underlying types. The top-level `bytes` exception for Java clients needs an explicit encoding choice before claiming support.
+- Protobuf requires a valid message-index path, complete tags and lengths, legal wire types for known fields, valid nested messages and required fields. Allow well-formed unknown fields. The path `[1, 0]` selects the first nested message of the second top-level type and encodes as `04 02 00`.
 
-These checks establish decodability. Two types can accept the same bytes. The broker cannot infer the
-actual writer or reliably detect client ciphertext. Use id checks for client-encrypted data. Bound the
-depth, work and memory per batch, including Avro arrays whose items encode to zero bytes. Distinguish
-temporary resource pressure from malformed data. The limits and exact decoder behavior require tests.
+These checks establish decodability. Two types can accept the same bytes. The broker cannot infer the actual writer or reliably detect client ciphertext. Use id checks for client-encrypted data. Bound the depth, work and memory per batch, including Avro arrays whose items encode to zero bytes. Distinguish temporary resource pressure from malformed data. The limits and exact decoder behavior require tests.
 
 ### Permissions
 
@@ -255,48 +165,25 @@ Use existing Iggy permissions. Check mutations against committed permissions and
 | Read for replay | Current `poll_messages` on the topic and a verified association with the writer, including its exact transitive pins |
 | Read all schemas | Global `manage_streams` |
 
-A producer with only send permission can use `POST /subjects/{subject}` for lookup. Registration uses
-`POST /subjects/{subject}/versions` and needs management permission. Automatic registration of an
-unbound import also needs global authority. A proposed safeguard requires permission to share a dependency
-before a new pin can expose it to another topic's readers. The policy for that grant remains open.
+A producer with only send permission can use `POST /subjects/{subject}` for lookup. Registration uses `POST /subjects/{subject}/versions` and needs management permission. Automatic registration of an unbound import also needs global authority. A proposed safeguard requires permission to share a dependency before a new pin can expose it to another topic's readers. The policy for that grant remains open.
 
-An id lookup returns the earliest submitted text by commit position among versions the caller can read.
-A `subject` query narrows that set. Sharing an id never exposes another team's comments. Filter listings
-and reverse references by permission. Historical access alone gives no listing, management or write
-rights. A historical reader can fetch the writer by id and dependencies by pinned subject and version,
-including soft-deleted pins. Apply current authorization to each request. Do not carry old grants forward
-with the data. Revocation cannot retrieve schemas already cached by a client.
+An id lookup returns the earliest submitted text by commit position among versions the caller can read. A `subject` query narrows that set. Sharing an id never exposes another team's comments. Filter listings and reverse references by permission. Historical access alone gives no listing, management or write rights.
+
+A historical reader can fetch the writer by id and dependencies by pinned subject and version, including soft-deleted pins. Apply current authorization to each request. Do not carry old grants forward with the data. Revocation cannot retrieve schemas already cached by a client.
 
 ### Replay and deletion
 
-For each retained message accepted under a binding, preserve a readable version of its writer under the
-original subject, its reported id and the entire graph of pinned versions. This includes a write that
-commits while the binding changes. A later unbind or rebind cannot release this protection. A recreated
-topic with the same name must not inherit the previous topic's access.
+For each retained message accepted under a binding, preserve a readable version of its writer under the original subject, its reported id and the entire graph of pinned versions. This includes a write that commits while the binding changes. A later unbind or rebind cannot release this protection. A recreated topic with the same name must not inherit the previous topic's access.
 
-For example, if Protobuf schema 57 pins `payments-types` version 3, the reader needs version 3 even after
-version 4 arrives. A lookup must check the stored id of version 3. It must never silently substitute a new version.
-A reader authorized only through orders gains no access to unrelated versions of `payments-types`.
+For example, if Protobuf schema 57 pins `payments-types` version 3, the reader needs version 3 even after version 4 arrives. A lookup must check the stored id of version 3. It must never silently substitute a new version. A reader authorized only through orders gains no access to unrelated versions of `payments-types`.
 
-One approach worth testing is to record distinct writer ids per partition segment and binding revision.
-Use the topic incarnation and the original subject to distinguish histories. Persist enough information to
-recover the association with the append. A summary built at segment close alone misses the active segment.
-Recovery must cover the unsealed tail and any change of binding within the segment. A stale or incomplete
-summary must block reclamation and cannot justify extra read access.
+One approach worth testing is to record distinct writer ids per partition segment and binding revision. Use the topic incarnation and the original subject to distinguish histories. Persist enough information to recover the association with the append. A summary built at segment close alone misses the active segment. Recovery must cover the unsealed tail and any change of binding within the segment. A stale or incomplete summary must block reclamation and cannot justify extra read access.
 
-In particular, closing a binding in metadata cannot by itself release the old subject. Keep it protected
-until every partition has fenced the previous revision and published evidence through its last old offset.
-If a partition is unavailable, delay deletion. A lookup that needs missing evidence returns a retryable
-error after the permission check. It cannot report that the writer is gone.
+In particular, closing a binding in metadata cannot by itself release the old subject. Keep it protected until every partition has fenced the previous revision and published evidence through its last old offset. If a partition is unavailable, delay deletion. A lookup that needs missing evidence returns a retryable error after the permission check. It cannot report that the writer is gone.
 
-This costs space per distinct association, plus indexes and retained schema bodies. Ten million orders
-with one writer in one segment under one binding need one association. In the worst case each message
-uses a different id. Compare that cost with retaining whole binding histories. The latter can keep many
-unused schemas and still needs evidence for narrowly scoped reads. The representation remains open.
+This costs space per distinct association, plus indexes and retained schema bodies. Ten million orders with one writer in one segment under one binding need one association. In the worst case each message uses a different id. Compare that cost with retaining whole binding histories. The latter can keep many unused schemas and still needs evidence for narrowly scoped reads. The representation remains open.
 
-Soft deletion hides a version from ordinary listings and latest reads. Preserve its id and pins. A
-registration after soft deletion gets a new version. Reject soft deletion of a dependency with active
-dependents. Protect dependencies of soft-deleted records against permanent deletion too.
+Soft deletion hides a version from ordinary listings and latest reads. Preserve its id and pins. A registration after soft deletion gets a new version. Reject soft deletion of a dependency with active dependents. Protect dependencies of soft-deleted records against permanent deletion too.
 
 Permanent deletion requires a prior soft delete. Check the following conditions atomically with removal.
 
@@ -304,26 +191,15 @@ Permanent deletion requires a prior soft delete. Check the following conditions 
 - No version still pins the target and no backup or in-flight transition needs the records.
 - The references, permissions and retention evidence used for the check are still current.
 
-Remove an id only with its last association and retire it permanently. Reclaim a shared canonical body
-only after its last id and all live snapshots release it.
+Remove an id only with its last association and retire it permanently. Reclaim a shared canonical body only after its last id and all live snapshots release it.
 
-Suppose a client deletes version 3 and loses the reply. An administrator then permanently removes it.
-If a new version takes number 3, the client's retry can hide the replacement. To keep numeric deletes
-safe, the proposal retires each issued version number under its subject name, even after subject
-recreation. Remember issued ranges across recovery. Imports may fill unused gaps but cannot reuse a
-retired number. This costs metadata and differs from [Confluent version reuse][deletion].
+Suppose a client deletes version 3 and loses the reply. An administrator then permanently removes it. If a new version takes number 3, the client's retry can hide the replacement. To keep numeric deletes safe, the proposal retires each issued version number under its subject name, even after subject recreation. Remember issued ranges across recovery. Imports may fill unused gaps but cannot reuse a retired number. This costs metadata and differs from [Confluent version reuse][deletion].
 
-Restrict version deletes to numeric targets. For whole-subject deletes, the proposal requires an
-`expected_revision` from the subject's version listing. Check it atomically before starting the delete.
-A missing or stale revision fails without changes. A retry must keep the original revision. Apply the
-same protection to every affected version. If removal spans transactions, resume only that deletion
-after a crash and recheck protection at each step.
+Restrict version deletes to numeric targets. For whole-subject deletes, the proposal requires an `expected_revision` from the subject's version listing. Check it atomically before starting the delete. A missing or stale revision fails without changes. A retry must keep the original revision. Apply the same protection to every affected version. If removal spans transactions, resume only that deletion after a crash and recheck protection at each step.
 
 ### Storage contract
 
-Production requires Iggy's embedded key-value store. The separate KV project owns the implementation.
-A temporary implementation can support development and contract tests. There is no production fallback
-or assumed delivery date. These are the operations and guarantees the registry needs.
+Production requires Iggy's embedded key-value store. The separate KV project owns the implementation. A temporary implementation can support development and contract tests. There is no production fallback or assumed delivery date. These are the operations and guarantees the registry needs.
 
 | Operation | Required guarantee |
 | --- | --- |
@@ -334,43 +210,25 @@ or assumed delivery date. These are the operations and guarantees the registry n
 | Persist and recover | Acknowledge and expose ids only after durable quorum commit. Recover ids, text, pins, retired ids, issued versions, subject revisions and replay evidence after failure or transfer. |
 | Pin and release | Keep a consistent read or backup alive within bounded resources. Defer reclamation until its last user releases it. |
 
-Parse and compare schemas outside the metadata commit. Check every input that can change the result,
-including subject history, configuration, pins and permissions. On conflict repeat the check against a
-fresh snapshot within a bounded work budget. An idempotent retry must find the existing registration.
-The registry builds the partition views. The KV project chooses its journal, checkpoint and physical layout.
+Parse and compare schemas outside the metadata commit. Check every input that can change the result, including subject history, configuration, pins and permissions. On conflict repeat the check against a fresh snapshot within a bounded work budget. An idempotent retry must find the existing registration. The registry builds the partition views. The KV project chooses its journal, checkpoint and physical layout.
 
 #### Backup and restore
 
-Partition offsets and metadata commit positions advance independently. An order can reach a partition
-segment before the next metadata checkpoint. Recovery must still find its writer and imports.
+Partition offsets and metadata commit positions advance independently. An order can reach a partition segment before the next metadata checkpoint. Recovery must still find its writer and imports.
 
-A backup must protect dependencies before it copies any partition. One proposed sequence is to hold
-reclamation, capture consistent partition snapshots and their replay evidence, then pin a confirmed metadata
-snapshot that covers every copied append. Preserve the associations for the copied offsets even if live
-retention advances or the topic changes during the copy. Record the partition cuts, topic incarnations and
-metadata position together. Fail the backup if protection lapses or coverage cannot be proved.
+A backup must protect dependencies before it copies any partition. One proposed sequence is to hold reclamation, capture consistent partition snapshots and their replay evidence, then pin a confirmed metadata snapshot that covers every copied append. Preserve the associations for the copied offsets even if live retention advances or the topic changes during the copy.
 
-Release the hold only once the backup owns stable copies or pins for everything it needs. Before serving
-restored data, verify the graph and reconcile permissions, including revocations since the backup.
-A missing writer or import must fail restore for that partition.
+Record the partition cuts, topic incarnations and metadata position together. Fail the backup if protection lapses or coverage cannot be proved.
 
-Restoring an older backup can lose id assignments. For example, a producer can still hold id 81 for
-a schema registered after the backup. To resume under the same registry identity, prove that all
-issued and retired ids, version numbers and revision history remain protected. The backup's high-water
-mark alone cannot prove this, especially with explicit ids.
+Release the hold only once the backup owns stable copies or pins for everything it needs. Before serving restored data, verify the graph and reconcile permissions, including revocations since the backup. A missing writer or import must fail restore for that partition.
 
-Otherwise recover as a separate registry. Isolate old clients and outstanding requests before exposing
-it. Rebuild serializers and caches. Quarantine buffered records until their writer and pins are verified
-and remap them if necessary. A new registry name alone cannot fence old Kafka values because the
-prefix carries only a number. The backup tool and coordination mechanism remain open.
+Restoring an older backup can lose id assignments. For example, a producer can still hold id 81 for a schema registered after the backup. To resume under the same registry identity, prove that all issued and retired ids, version numbers and revision history remain protected. The backup's high-water mark alone cannot prove this, especially with explicit ids.
+
+Otherwise recover as a separate registry. Isolate old clients and outstanding requests before exposing it. Rebuild serializers and caches. Quarantine buffered records until their writer and pins are verified and remap them if necessary. A new registry name alone cannot fence old Kafka values because the prefix carries only a number. The backup tool and coordination mechanism remain open.
 
 ### HTTP compatibility target
 
-Iggy implements the protocol in Rust. Neither the server nor the Rust SDK requires Confluent software.
-The following subset of the [registry API][registry-api] is a target for verification. Mount the routes
-under `/schema-registry` on Iggy's HTTP listener. Use Iggy bearer authentication or, over HTTPS, Basic
-authentication with the Iggy username and personal access token. Treat an encoded slash in an import
-such as `common%2Fmoney.proto` as part of a single subject name.
+Iggy implements the protocol in Rust. Neither the server nor the Rust SDK requires Confluent software. The following subset of the [registry API][registry-api] is a target for verification. Mount the routes under `/schema-registry` on Iggy's HTTP listener. Use Iggy bearer authentication or, over HTTPS, Basic authentication with the Iggy username and personal access token. Treat an encoded slash in an import such as `common%2Fmoney.proto` as part of a single subject name.
 
 | Operation | Routes |
 | --- | --- |
@@ -385,77 +243,41 @@ such as `common%2Fmoney.proto` as part of a single subject name.
 | Import and inspect mode | `GET` and `PUT` on `/mode` and `/mode/{subject}` |
 | List schema types | `GET /schemas/types` |
 
-The routes accept `application/vnd.schemaregistry.v1+json`, `application/vnd.schemaregistry+json`, and
-`application/json`, and return the corresponding registry JSON shapes. `deleted=true` applies to lookups and reads,
-`permanent=true` to deletion, `verbose=true` to compatibility tests, and `normalize` to registration, lookup, and
-compatibility tests. The Confluent 8.1.1 client sends `fetchMaxId=false` with id reads, and the routes accept it.
+The routes accept `application/vnd.schemaregistry.v1+json`, `application/vnd.schemaregistry+json`, and `application/json`, and return the corresponding registry JSON shapes. `deleted=true` applies to lookups and reads, `permanent=true` to deletion, `verbose=true` to compatibility tests, and `normalize` to registration, lookup, and compatibility tests. The Confluent 8.1.1 client sends `fetchMaxId=false` with id reads, and the routes accept it.
 
-With `fetchMaxId=true`, return the high-water mark in `maxId`. Support the default `format` only.
-A request for a specific subject on an id lookup must match an authorized association for that subject.
-An id-only lookup can resolve the original writer after a rebind. A client that always sends a different
-subject needs a matching association or a change of configuration. Do not silently widen the lookup.
+With `fetchMaxId=true`, return the high-water mark in `maxId`. Support the default `format` only. A request for a specific subject on an id lookup must match an authorized association for that subject. An id-only lookup can resolve the original writer after a rebind. A client that always sends a different subject needs a matching association or a change of configuration. Do not silently widen the lookup.
 
-Return `error_code` and `message`. The target includes HTTP 404 with 40401, 40402 and 40403 for missing
-subjects, versions and schemas respectively, HTTP 422 with 42201 for invalid schemas, and HTTP 409 with
-409 for incompatible registration. A compatibility test returns `{"is_compatible":false}` on mismatch
-with details when `verbose=true`. Distinguish quota failures and retryable capacity limits from invalid
-schemas. Return an explicit unsupported error for nonempty `metadata` or `ruleSet`, contexts, tags, GUID
-workflows and unsupported formats. Verify error shapes, retries and deletion responses per operation.
+Return `error_code` and `message`. The target includes HTTP 404 with 40401, 40402 and 40403 for missing subjects, versions and schemas respectively, HTTP 422 with 42201 for invalid schemas, and HTTP 409 with 409 for incompatible registration. A compatibility test returns `{"is_compatible":false}` on mismatch with details when `verbose=true`.
 
-Differences include semantic matching by default, explicit ids outside import, access filtering and
-[deletion protection](#replay-and-deletion). Whole-subject `DELETE /subjects/{subject}` with
-`expected_revision` is an Iggy extension. The proposed version listing returns this opaque revision
-in a response header to a manager. It changes on every subject mutation, including recreation.
-Unconditional whole-subject deletion and deletion by `latest` are outside the compatibility target.
+Distinguish quota failures and retryable capacity limits from invalid schemas. Return an explicit unsupported error for nonempty `metadata` or `ruleSet`, contexts, tags, GUID workflows and unsupported formats. Verify error shapes, retries and deletion responses per operation.
+
+Differences include semantic matching by default, explicit ids outside import, access filtering and [deletion protection](#replay-and-deletion). Whole-subject `DELETE /subjects/{subject}` with `expected_revision` is an Iggy extension. The proposed version listing returns this opaque revision in a response header to a manager. It changes on every subject mutation, including recreation. Unconditional whole-subject deletion and deletion by `latest` are outside the compatibility target.
 
 ### Kafka gateway
 
-Target the Java Avro and Protobuf serializers and deserializers at 8.1.1 with numeric payload prefixes,
-value schemas and `TopicNameStrategy`. Bind the Kafka topic name plus `-value`. Keys remain unchanged.
-Other naming strategies, header GUIDs and other client versions are outside this initial claim.
+Target the Java Avro and Protobuf serializers and deserializers at 8.1.1 with numeric payload prefixes, value schemas and `TopicNameStrategy`. Bind the Kafka topic name plus `-value`. Keys remain unchanged. Other naming strategies, header GUIDs and other client versions are outside this initial claim.
 
 #### Retries and binding changes
 
-Suppose an idempotent producer sends a one-byte value to an unbound topic. The partition commits it at offset 17
-but the reply is lost. The owner then binds the topic. If the gateway rejects the retry as too short
-for a schema prefix, the producer sees a failure for a successful write.
+Suppose an idempotent producer sends a one-byte value to an unbound topic. The partition commits it at offset 17 but the reply is lost. The owner then binds the topic. If the gateway rejects the retry as too short for a schema prefix, the producer sees a failure for a successful write.
 
-The reverse change also matters. A gateway can strip a prefix just before the owner unbinds the topic.
-The partition now accepts any id in range. Kafka fetch can reconstruct the bytes, yet the write has
-no protected writer. A refresh only on schema errors misses this case.
+The reverse change also matters. A gateway can strip a prefix just before the owner unbinds the topic. The partition now accepts any id in range. Kafka fetch can reconstruct the bytes, yet the write has no protected writer. A refresh only on schema errors misses this case.
 
-The proposal adds a condition to each gateway send, including sends to unbound topics. Carry the
-partition incarnation and the exact schema-option revision used to map the batch. Capture both for
-the same topic instance. Advance the revision on every policy change, including unbind. A minimum
-metadata position alone allows a newer, incompatible policy. The condition travels with the request
-and takes no space in stored messages.
+The proposal adds a condition to each gateway send, including sends to unbound topics. Carry the partition incarnation and the exact schema-option revision used to map the batch. Capture both for the same topic instance. Advance the revision on every policy change, including unbind. A minimum metadata position alone allows a newer, incompatible policy. The condition travels with the request and takes no space in stored messages.
 
 After structural checks and authorization, the partition primary decides in this order.
 
 1. Reject a different incarnation. Never redirect an outstanding send to a recreated topic.
-2. For an idempotent producer, check the producer id, epoch and sequence range in normal admission order.
-   Return the original offset for a retained duplicate. Preserve sequence and epoch errors. If an earlier
-   queued or in-flight copy can still commit, report an uncertain outcome.
-3. For a fresh write, require the expected revision at admission and again at prepare, including after
-   queueing or upload. If the owner view lags the partition's required revision, return a retryable
-   error. A mismatch consumes no sequence or offset. Only a matching revision permits
-   the owner's schema checks and append.
+2. For an idempotent producer, check the producer id, epoch and sequence range in normal admission order. Return the original offset for a retained duplicate. Preserve sequence and epoch errors. If an earlier queued or in-flight copy can still commit, report an uncertain outcome.
+3. For a fresh write, require the expected revision at admission and again at prepare, including after queueing or upload. If the owner view lags the partition's required revision, return a retryable error. A mismatch consumes no sequence or offset. Only a matching revision permits the owner's schema checks and append.
 
-If the gateway cannot map a well-formed batch under its cached policy, send the primary the same
-condition, record count and any producer fields for an ordered check that cannot append. Only a fresh
-batch under matching policy gets the schema refusal. This costs a round trip on that error path.
-Successful sends carry the condition with the batch. The original offset guarantee is limited to
-[retained producer state][idempotence]. Plain sends still have at-least-once semantics.
+If the gateway cannot map a well-formed batch under its cached policy, send the primary the same condition, record count and any producer fields for an ordered check that cannot append. Only a fresh batch under matching policy gets the schema refusal. This costs a round trip on that error path. Successful sends carry the condition with the batch. The original offset guarantee is limited to [retained producer state][idempotence]. Plain sends still have at-least-once semantics.
 
-On a definite revision mismatch with no append, refresh and remap once from the original records.
-Keep the producer sequence, deadline and memory budget. Return a retryable error on another change.
-A timeout alone never authorizes a remap.
+On a definite revision mismatch with no append, refresh and remap once from the original records. Keep the producer sequence, deadline and memory budget. Return a retryable error on another change. A timeout alone never authorizes a remap.
 
 #### Record values
 
-On a bound topic reject short or empty non-null values, a nonzero magic byte, invalid ids and the
-`__value_schema_id` header under the rules above. Strip exactly five bytes before any envelope encoding.
-On an unbound topic preserve the original value and leave the id zero.
+On a bound topic reject short or empty non-null values, a nonzero magic byte, invalid ids and the `__value_schema_id` header under the rules above. Strip exactly five bytes before any envelope encoding. On an unbound topic preserve the original value and leave the id zero.
 
 | Kafka value on a bound topic | Ordinary Iggy message | Fetch result |
 | --- | --- | --- |
@@ -463,32 +285,17 @@ On an unbound topic preserve the original value and leave the id zero.
 | Empty non-null value | Reject because the prefix is missing | No append |
 | Five-byte prefix alone | Nonzero id, zero payload bytes and no value marker | The original five bytes |
 
-The last case can encode an Avro record with no fields. Bypass the gateway's empty-value placeholder
-for an id-bearing datum. An extra zero byte changes the data and fails the Avro trailing-byte check.
-Payload validation still rejects an incomplete datum, including Protobuf without message indexes.
+The last case can encode an Avro record with no fields. Bypass the gateway's empty-value placeholder for an id-bearing datum. An extra zero byte changes the data and fails the Avro trailing-byte check. Payload validation still rejects an incomplete datum, including Protobuf without message indexes.
 
-On fetch restore the prefix for each nonzero id from the stored message, independent of the current
-binding. For an envelope, extract the value first. Preserve zero-id records as stored, including data
-from before the topic was bound. Count the extra five bytes in the fetch budget. A native consumer
-must unwrap a Kafka envelope before schema decoding. For payload validation the gateway rejects
-non-null values that require an envelope until the broker can check the enclosed value.
+On fetch restore the prefix for each nonzero id from the stored message, independent of the current binding. For an envelope, extract the value first. Preserve zero-id records as stored, including data from before the topic was bound. Count the extra five bytes in the fetch budget. A native consumer must unwrap a Kafka envelope before schema decoding. For payload validation the gateway rejects non-null values that require an envelope until the broker can check the enclosed value.
 
-A Kafka tombstone has a null value and id zero. Mapping version 1 uses `kafka.v`, `kafka.value=null`
-and a one-byte placeholder for ordinary tombstones. Native writers can set those headers too. The
-broker and gateway must agree on the null value. For an envelope, a header alone cannot establish
-that the enclosed value is absent. Reject ambiguous shapes on bound topics. The exact checks and
-support for enveloped tombstones need agreement.
+A Kafka tombstone has a null value and id zero. Mapping version 1 uses `kafka.v`, `kafka.value=null` and a one-byte placeholder for ordinary tombstones. Native writers can set those headers too. The broker and gateway must agree on the null value. For an envelope, a header alone cannot establish that the enclosed value is absent. Reject ambiguous shapes on bound topics. The exact checks and support for enveloped tombstones need agreement.
 
-The [Java 8.1.1 Avro serializer][java-bytes] writes top-level `bytes` without Avro's usual length prefix.
-Both encodings can accept the same input with different results. Avoid guessing from the payload.
-The recommendation is to exclude this root type from the gateway compatibility claim until Rust and
-Java agree on one representation. Ordinary `bytes` fields inside records use normal Avro encoding.
+The [Java 8.1.1 Avro serializer][java-bytes] writes top-level `bytes` without Avro's usual length prefix. Both encodings can accept the same input with different results. Avoid guessing from the payload. The recommendation is to exclude this root type from the gateway compatibility claim until Rust and Java agree on one representation. Ordinary `bytes` fields inside records use normal Avro encoding.
 
 ### Binary registry commands
 
-The proposed Rust `SchemaClient` uses the same registry logic, limits and permissions over HTTP and over
-the existing TCP, QUIC or WebSocket connection. Operator functions such as deletion and configuration
-stay on HTTP initially.
+The proposed Rust `SchemaClient` uses the same registry logic, limits and permissions over HTTP and over the existing TCP, QUIC or WebSocket connection. Operator functions such as deletion and configuration stay on HTTP initially.
 
 | Command | Request | Reply |
 | --- | --- | --- |
@@ -498,55 +305,35 @@ stay on HTTP initially.
 | `GetSchemaVersion` | Subject, a version number or the latest version, and `deleted` | Schema id, version, schema type, schema text and references |
 | `GetSchemaBinding` | Stream and topic | Bound subject if any, `message_schema_ids`, `schema_validation`, and the schema-option revision |
 
-The Iggy-specific HTTP equivalent of `GetSchemaBinding` is
-`GET /schema-registry/bindings/streams/{stream}/topics/{topic}`. A sender, reader or manager of that topic
-can inspect just these options. This lets a send-only client resolve the subject without broader topic access.
+The Iggy-specific HTTP equivalent of `GetSchemaBinding` is `GET /schema-registry/bindings/streams/{stream}/topics/{topic}`. A sender, reader or manager of that topic can inspect just these options. This lets a send-only client resolve the subject without broader topic access.
 
-A Rust serializer resolves its id at construction. Automatic registration defaults to off. An unbound
-topic needs an explicit subject. Serialization uses the cached id and, for Protobuf, the message indexes.
-On `InvalidSchemaId` the producer wrapper returns the error and invalidates the cached id and any inferred
-subject before the next send. Deserialization uses a cache scoped to the registry and credentials.
-On a miss, fetch the writer by id and the exact imports, even if a newer version exists.
+A Rust serializer resolves its id at construction. Automatic registration defaults to off. An unbound topic needs an explicit subject. Serialization uses the cached id and, for Protobuf, the message indexes. On `InvalidSchemaId` the producer wrapper returns the error and invalidates the cached id and any inferred subject before the next send.
+
+Deserialization uses a cache scoped to the registry and credentials. On a miss, fetch the writer by id and the exact imports, even if a newer version exists.
 
 ### Wire, storage, and SDK compatibility
 
-The schema id occupies the first four of the eight reserved bytes, at offsets 40 to 43 of the 48-byte message frame and
-at offsets 56 to 59 of the 64-byte message header that the SDKs expose, in little-endian order. The four bytes after it,
-at offsets 44 to 47 and 60 to 63, stay reserved and zero. The frame keeps its size and layout, and the message checksum
-already covers those bytes. Topic segments, batches and payloads keep their format. A message stored before the field is
-defined has zero in those bytes and reads as a message without a schema id.
+The schema id occupies the first four of the eight reserved bytes, at offsets 40 to 43 of the 48-byte message frame and at offsets 56 to 59 of the 64-byte message header that the SDKs expose, in little-endian order. The four bytes after it, at offsets 44 to 47 and 60 to 63, stay reserved and zero.
 
-An older decoder can treat nonzero reserved bytes as segment damage. The proposed release changes the
-storage marker before writing new data, bumps the replica wire revision and versions the snapshots and
-state transfer. Stop the cluster, take a verified backup and upgrade all nodes together. Restart an
-interrupted migration safely. Older builds must refuse the upgraded directory. Rollback requires a
-restore of the pre-upgrade backup and loses subsequent writes. Exclude geo and shadow topics until
-cross-cluster readers can enforce the same format and registry guarantees.
+The frame keeps its size and layout, and the message checksum already covers those bytes. Topic segments, batches and payloads keep their format. A message stored before the field is defined has zero in those bytes and reads as a message without a schema id.
 
-Bump the binary client protocol version. Accept the previous version only if conformance tests cover all
-commands. In that case deny older binary clients a poll on an enabled topic, including a parked poll that
-completes after enablement. Otherwise refuse login. Upgrade the gateway and connectors before enabling ids.
+An older decoder can treat nonzero reserved bytes as segment damage. The proposed release changes the storage marker before writing new data, bumps the replica wire revision and versions the snapshots and state transfer.
 
-All SDKs must preserve the field, expose the topic options and classify retryable errors. Keep Rust's
-`reserved: u64` with typed accessors and validate nonzero ids on send. Changes to public binary protocol
-structs such as `RawMessage` can break struct literals and need a crate version change. Stored reads
-preserve the bytes and verify checksums. Only admission enforces zero in the remaining reserved bytes.
+Stop the cluster, take a verified backup and upgrade all nodes together. Restart an interrupted migration safely. Older builds must refuse the upgraded directory. Rollback requires a restore of the pre-upgrade backup and loses subsequent writes. Exclude geo and shadow topics until cross-cluster readers can enforce the same format and registry guarantees.
 
-HTTP has no login version gate. A load balancer can route a capability check and the actual send to
-different servers. The current [HTTP decoder][http-decoder] ignores unknown message keys but rejects
-unknown top-level keys. Require `"require_schema_ids": true` at the top level of any send with a
-nonzero `schema_id` on a message. An upgraded server rejects an id without that flag and validates
-the ids before append. Preserve the flag and ids through forwarding and retries. Never fall back to
-a send without them. Check older releases for rejection before claiming safe interoperability.
+Bump the binary client protocol version. Accept the previous version only if conformance tests cover all commands. In that case deny older binary clients a poll on an enabled topic, including a parked poll that completes after enablement. Otherwise refuse login. Upgrade the gateway and connectors before enabling ids.
 
-Return a nonzero id in the HTTP poll header alongside the packed `reserved` field. Test older HTTP
-decoders. A forwarder must deliberately clear an id to send to a topic without ids.
+All SDKs must preserve the field, expose the topic options and classify retryable errors. Keep Rust's `reserved: u64` with typed accessors and validate nonzero ids on send. Changes to public binary protocol structs such as `RawMessage` can break struct literals and need a crate version change. Stored reads preserve the bytes and verify checksums. Only admission enforces zero in the remaining reserved bytes.
+
+HTTP has no login version gate. A load balancer can route a capability check and the actual send to different servers. The current [HTTP decoder][http-decoder] ignores unknown message keys but rejects unknown top-level keys.
+
+Require `"require_schema_ids": true` at the top level of any send with a nonzero `schema_id` on a message. An upgraded server rejects an id without that flag and validates the ids before append. Preserve the flag and ids through forwarding and retries. Never fall back to a send without them. Check older releases for rejection before claiming safe interoperability.
+
+Return a nonzero id in the HTTP poll header alongside the packed `reserved` field. Test older HTTP decoders. A forwarder must deliberately clear an id to send to a topic without ids.
 
 ### How to evaluate the proposal
 
-Use the deterministic simulator for registration conflicts, concurrent deletion and pin creation, primary
-changes, partial binding transitions and retries of committed batches. Run the same storage contract
-tests against a test implementation and Iggy's production KV.
+Use the deterministic simulator for registration conflicts, concurrent deletion and pin creation, primary changes, partial binding transitions and retries of committed batches. Run the same storage contract tests against a test implementation and Iggy's production KV.
 
 | Integration test | Required observation |
 | --- | --- |
@@ -560,46 +347,28 @@ tests against a test implementation and Iggy's production KV.
 | Protocol and identity | Check each route, error and flag independently. Exercise alias ids, strict text, changed pins, soft deletes, conflicting imports, old clients and upgrades. |
 | Validation | Compare with decoders and fuzz malformed and worst-case inputs. Exercise queued, encrypted and placed batches. A rejected batch leaves the offset and producer sequence unchanged. |
 
-Measure produce latency and throughput with the registry disabled, with id checks and with payload
-checks. Include cold misses, mixed ids, concurrent registration and maximum-size batches on a shared
-shard. Compare identical hardware, data and offered load. As initial targets for discussion, try a p99
-latency increase of at most 2% on untouched topics versus the previous release and 10% for bound id
-checks versus unbound writes. These are unmeasured targets. Measure interference on neighboring
-partitions separately from the cost on the validating topic.
+Measure produce latency and throughput with the registry disabled, with id checks and with payload checks. Include cold misses, mixed ids, concurrent registration and maximum-size batches on a shared shard. Compare identical hardware, data and offered load.
 
-Size limits must cover submitted and canonical bytes, resolved graphs, comparison work, queued requests,
-parsed schemas, pinned snapshots and replay indexes. Start experiments with 1 MiB submitted schemas and
-1,024 versions per subject. Measure actual memory, disk, transfer, recovery and gateway copy costs before
-choosing defaults. If the registry fills, refuse new work before dropping required history.
+As initial targets for discussion, try a p99 latency increase of at most 2% on untouched topics versus the previous release and 10% for bound id checks versus unbound writes. These are unmeasured targets. Measure interference on neighboring partitions separately from the cost on the validating topic.
+
+Size limits must cover submitted and canonical bytes, resolved graphs, comparison work, queued requests, parsed schemas, pinned snapshots and replay indexes. Start experiments with 1 MiB submitted schemas and 1,024 versions per subject. Measure actual memory, disk, transfer, recovery and gateway copy costs before choosing defaults. If the registry fills, refuse new work before dropping required history.
 
 ## Drawbacks
 
-The coordinated upgrade affects every cluster that takes this release. Every SDK must preserve the header.
-The server must maintain parsers, evolution rules and old canonicalization algorithms. A large payload check
-can delay unrelated partitions on the same shard. Registry misses can require a quorum even when the
-partition itself is healthy. Long retention can keep schemas and their imports alive for years.
-The production release also depends on the separate KV project.
+The coordinated upgrade affects every cluster that takes this release. Every SDK must preserve the header. The server must maintain parsers, evolution rules and old canonicalization algorithms. A large payload check can delay unrelated partitions on the same shard. Registry misses can require a quorum even when the partition itself is healthy. Long retention can keep schemas and their imports alive for years. The production release also depends on the separate KV project.
 
 ## Rationale and alternatives
 
-- An external registry works today for teams that coordinate credentials, backups and retention themselves.
-  Embedding the registry lets the partition check ids locally and protects historical reads across rebinding.
-- A prefix on every native message simplifies Kafka forwarding but changes every native payload and can
-  disappear under client encryption. A user header requires parsing and can also be encrypted. The reserved
-  field costs no extra frame bytes. The id determines the format. Protobuf indexes have variable length.
-- A dedicated storage engine duplicates recovery work. Waiting for the shared KV store adds schedule risk
-  but keeps one production storage contract.
-- Rejecting a whole batch preserves retry semantics. Partial acceptance or dead-letter delivery requires
-  per-message outcomes and a way to retry without duplicating successful writes.
+- An external registry works today for teams that coordinate credentials, backups and retention themselves. Embedding the registry lets the partition check ids locally and protects historical reads across rebinding.
+- A prefix on every native message simplifies Kafka forwarding but changes every native payload and can disappear under client encryption. A user header requires parsing and can also be encrypted. The reserved field costs no extra frame bytes. The id determines the format. Protobuf indexes have variable length.
+- A dedicated storage engine duplicates recovery work. Waiting for the shared KV store adds schedule risk but keeps one production storage contract.
+- Rejecting a whole batch preserves retry semantics. Partial acceptance or dead-letter delivery requires per-message outcomes and a way to retry without duplicating successful writes.
 
 ## Prior art
 
-- [Confluent Schema Registry][registry-api] supplies the subject protocol and [wire format][wire-format].
-  Numeric framing lets existing serializers work through the gateway. GUID headers need a different mapping.
-- [Redpanda](https://docs.redpanda.com/streaming/current/manage/schema-reg/schema-id-validation/) demonstrates
-  local schema id checks. Those checks alone cannot tell if a value decodes.
-- [Google Cloud Pub/Sub](https://docs.cloud.google.com/pubsub/docs/publish-topics-schema) checks published
-  values. The optional mode here has a similar goal with Iggy's batch semantics.
+- [Confluent Schema Registry][registry-api] supplies the subject protocol and [wire format][wire-format]. Numeric framing lets existing serializers work through the gateway. GUID headers need a different mapping.
+- [Redpanda](https://docs.redpanda.com/streaming/current/manage/schema-reg/schema-id-validation/) demonstrates local schema id checks. Those checks alone cannot tell if a value decodes.
+- [Google Cloud Pub/Sub](https://docs.cloud.google.com/pubsub/docs/publish-topics-schema) checks published values. The optional mode here has a similar goal with Iggy's batch semantics.
 
 [registry-api]: https://docs.confluent.io/platform/current/schema-registry/develop/api.html
 [idempotence]: ../gateways/kafka/docs/IDEMPOTENCE.md
@@ -610,18 +379,12 @@ The production release also depends on the separate KV project.
 
 ## Unresolved questions
 
-- How can partitions prove which writers remain in use across retention, replay and backup at acceptable cost?
-  Which component coordinates the backup cut with KV and partition recovery?
+- How can partitions prove which writers remain in use across retention, replay and backup at acceptable cost? Which component coordinates the backup cut with KV and partition recovery?
 - Who can reserve an explicit schema id? What permission allows a subject manager to share a dependency?
-- How should the gateway carry the revision and request a decision without an append? Can the existing
-  partition admission path order that check with queued sends without extra work on successful writes?
+- How should the gateway carry the revision and request a decision without an append? Can the existing partition admission path order that check with queued sends without extra work on successful writes?
 - Are version retirement and conditional whole-subject deletion acceptable compatibility trade-offs?
 - Should a soft-deleted writer remain eligible for new writes if it no longer participates in compatibility checks?
-- What limits keep validation affordable for other partitions? How should the gateway handle enveloped
-  tombstones and Java's raw top-level Avro `bytes` values? Can clients that always qualify lookups by
-  subject replay across a subject change without configuration changes?
-- Which commands and bounded error details do producers need at launch? Can the existing client protocol
-  report failed positions without changing batch atomicity?
+- What limits keep validation affordable for other partitions? How should the gateway handle enveloped tombstones and Java's raw top-level Avro `bytes` values? Can clients that always qualify lookups by subject replay across a subject change without configuration changes?
+- Which commands and bounded error details do producers need at launch? Can the existing client protocol report failed positions without changing batch atomicity?
 
-Other formats, key subjects, additional naming strategies, partial acceptance and dead-letter delivery
-can be considered separately.
+Other formats, key subjects, additional naming strategies, partial acceptance and dead-letter delivery can be considered separately.
