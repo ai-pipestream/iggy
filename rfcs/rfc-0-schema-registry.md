@@ -10,11 +10,15 @@ This proposal adds an embedded schema registry to Iggy. It targets a subset of t
 
 ## Motivation
 
-An orders team adds a required field to an Avro record. New consumers can read today's orders but fail when they replay yesterday's messages. A compatibility check at registration can catch this before deployment. When the team shares a Protobuf type such as `Money` with the billing team, each schema needs a stable reference to the exact version it uses.
+Iggy is built for high-throughput messaging. A natural next step is an embedded schema registry, a feature common to many streaming platforms. Shared schemas help teams build type-safe producers and consumers, catch incompatible changes early, and write less serialization and deserialization code.
 
-A team moving producers to Iggy may still have Kafka consumers that use existing Avro or Protobuf deserializers. Those clients expect a schema id in the value prefix and use it to fetch the writer schema over HTTP. If the Kafka gateway restores the prefix and Iggy handles those lookups, the team can migrate producers and consumers separately.
+A primary goal is compatibility with the Confluent Schema Registry APIs and wire formats used by Kafka clients. Teams that rely on those interfaces could adopt Iggy gradually, keeping their existing Avro and Protobuf serializers and deserializers as they migrate.
 
-Native clients need no separate registry service. Keeping the registry in Iggy also lets a partition check ids locally and lets Iggy protect the schemas needed for replay.
+This RFC uses a typical order processing example throughout. An online store is moving its order stream from Kafka to Iggy. Its checkout service publishes an Avro `Order` record for each purchase. Its billing service reads those records and occasionally replays older orders to reconcile payments.
+
+Suppose checkout adds a required `currency` field without a default. The updated billing service can read today’s orders but fails when it replays yesterday’s. A backward compatibility check at registration catches the problem before either service deploys the change.
+
+Embedding the registry lets Iggy check schema IDs locally and preserve the schemas needed for replay. Native clients can use their existing Iggy connection.
 
 ## Guide-level explanation
 
