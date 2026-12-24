@@ -24,13 +24,17 @@ Suppose checkout adds a required `currency` field without a default. The updated
 
 ## Guide-level explanation
 
-### Subjects, versions, and schema ids
+### Subjects, versions, and schema IDs
 
 ![A producer registers Order and sends messages with id 42. The partition checks the id locally. The consumer fetches the schema on a cache miss.](assets/schema-registry-flow.svg)
 
-A subject owns a line of schema versions. Suppose the Avro `Order` schema is the first version registered under `orders-value` and the registry returns id 42. If the reply is lost, the producer can submit the same request again. It gets 42 back and the subject still has one version.
+Checkout includes a schema ID with each order so billing can look up the exact schema checkout used to write it.
 
-If the team adds `currency` with a default, the registry accepts the new schema as version 2. If this schema is new to the registry, it gets a new id, say 43. Yesterday's orders still carry 42. Consumers can cache both schemas by id. Another subject that registers the same canonical schemas gets its own version history and uses the same global ids.
+Before checkout sends its first order, the team registers the Avro schema for `Order` under the subject `orders-value`. This is version 1 for that subject. In this example, the registry returns ID `42`. If the reply gets lost, retrying the same registration returns `42` without creating another version.
+
+Later, the team adds `currency` with a default of `USD`. The registry accepts the change as version 2 of `orders-value` and assigns the new schema ID `43`. New orders carry `43`, while yesterday’s orders still carry `42`. Billing can cache both schemas by ID.
+
+Version numbers are local to a subject. Schema IDs apply across the registry. If another team registers the original `Order` schema under a new subject, it gets version 1 there and reuses ID `42`.
 
 ### Schema registration and lookup
 
