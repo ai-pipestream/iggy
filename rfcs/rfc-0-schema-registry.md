@@ -24,7 +24,7 @@ A subject owns a line of schema versions. Suppose the Avro `Order` schema is the
 
 If the team adds `currency` with a default, the registry accepts the new schema as version 2. If this schema is new to the registry, it gets a new id, say 43. Yesterday's orders still carry 42. Consumers can cache both schemas by id. Another subject that registers the same canonical schemas gets its own version history and uses the same global ids.
 
-### Registering and reading back
+### Schema registration and lookup
 
 A producer with management permission sends `POST /schema-registry/subjects/orders-value/versions` with two fields in the JSON body. The `schema` field holds the Avro definition as a JSON string.
 
@@ -39,11 +39,13 @@ Registering a schema is a management operation, so a producer that can only send
 
 ### Compatibility rules and errors
 
+![An Avro v2 reader supplies its USD default for an order written with v1 and keeps the explicit EUR value in an order written with v2.](assets/schema-registry-evolution.svg)
+
 Each subject carries a compatibility rule. The default rule is `BACKWARD`, which means consumers using the new schema must still read data written with the previous one. Subjects can choose another rule, and a global default covers subjects without an override. A failed registration stores nothing.
 
 Suppose the team adds a required Avro `currency` field without a default. Yesterday's orders have no value for it. Under `BACKWARD`, registration returns HTTP 409 with an `error_code` and a `message` explaining the incompatibility. The team can test the change without registering it and request details with `verbose=true`.
 
-### What happens when a topic changes subjects
+### Topic rebinding and replay
 
 ![An authorized reader replays a partition in offset order, fetching writer 42 for earlier orders and writer 81 for messages after the change.](assets/schema-registry-replay.svg)
 
@@ -60,6 +62,8 @@ Suppose the owner switches to `purchases-value` before registering version 2. Th
 The change controls new writes. A reader with permission to replay the topic can still decode the earlier orders. Revoking that permission still stops new lookups through the topic. A schema id alone grants no access.
 
 ### Message bytes
+
+![The gateway converts id 57 from a big-endian Kafka prefix to a little-endian Iggy header. The Protobuf index and message stay together in the payload.](assets/schema-registry-gateway.svg)
 
 On a bound topic, the Kafka gateway moves the schema id from the [Confluent value prefix][wire-format] into the Iggy message header. For example, consider id 57 and the first top-level message in a Protobuf file.
 
@@ -113,6 +117,8 @@ Ids and versions range from 1 to 2^31 - 1. Automatic allocation takes the next f
 An optional client id in `READWRITE` is an Iggy extension. Normal compatibility checks still apply and Iggy assigns the version. Reject a conflicting id for an existing match in that subject. The permission to reserve a global id remains open. Two independent registries can assign the same id to different schemas. Copying ids cannot resolve that conflict.
 
 ### Topic options and batch admission
+
+![On a bound topic, a confirmed miss for id 81 rejects the entire batch. A timeout calls for a retry. Matching ids proceed to any required payload checks.](assets/schema-registry-batch.svg)
 
 | Topic configuration | New writes |
 | --- | --- |
@@ -172,6 +178,8 @@ An id lookup returns the earliest submitted text by commit position among versio
 A historical reader can fetch the writer by id and dependencies by pinned subject and version, including soft-deleted pins. Apply current authorization to each request. Do not carry old grants forward with the data. Revocation cannot retrieve schemas already cached by a client.
 
 ### Replay and deletion
+
+![A backup protects writer 57 and its pinned imports after the last old order expires. When the backup expires, Iggy must still check all conditions before deletion.](assets/schema-registry-retention.svg)
 
 For each retained message accepted under a binding, preserve a readable version of its writer under the original subject, its reported id and the entire graph of pinned versions. This includes a write that commits while the binding changes. A later unbind or rebind cannot release this protection. A recreated topic with the same name must not inherit the previous topic's access.
 
@@ -259,6 +267,8 @@ Target the Java Avro and Protobuf serializers and deserializers at 8.1.1 with nu
 
 #### Retries and binding changes
 
+![The first send commits at offset 17. After a lost reply and a change of binding, the primary recognizes the retained duplicate and returns 17 without a second append.](assets/schema-registry-retry.svg)
+
 Suppose an idempotent producer sends a one-byte value to an unbound topic. The partition commits it at offset 17 but the reply is lost. The owner then binds the topic. If the gateway rejects the retry as too short for a schema prefix, the producer sees a failure for a successful write.
 
 The reverse change also matters. A gateway can strip a prefix just before the owner unbinds the topic. The partition now accepts any id in range. Kafka fetch can reconstruct the bytes, yet the write has no protected writer. A refresh only on schema errors misses this case.
@@ -331,7 +341,7 @@ Require `"require_schema_ids": true` at the top level of any send with a nonzero
 
 Return a nonzero id in the HTTP poll header alongside the packed `reserved` field. Test older HTTP decoders. A forwarder must deliberately clear an id to send to a topic without ids.
 
-### How to evaluate the proposal
+### Evaluation plan
 
 Use the deterministic simulator for registration conflicts, concurrent deletion and pin creation, primary changes, partial binding transitions and retries of committed batches. Run the same storage contract tests against a test implementation and Iggy's production KV.
 
