@@ -6,13 +6,15 @@
 
 ## Summary
 
-This proposal adds an embedded schema registry to Iggy. Iggy checks Avro and Protobuf compatibility at registration. A four-byte schema id in the header lets readers fetch the writer schema after a topic changes subjects. Bound topics check ids by default and can also validate payloads. The Rust SDK reuses its connection. Kafka clients use the gateway and a subset of the Schema Registry HTTP API.
+This proposal adds an embedded schema registry to Iggy. It targets a subset of the Confluent Schema Registry HTTP API and wire format without requiring Confluent software in Iggy or its Rust SDK. Iggy checks Avro and Protobuf compatibility at registration. A four-byte schema id in the header lets readers fetch the writer schema after a topic changes subjects. Bound topics check ids by default and can also validate payloads. The Rust SDK reuses its connection.
 
 ## Motivation
 
 An orders team adds a required field to an Avro record. New consumers can read today's orders but fail when they replay yesterday's messages. A compatibility check at registration can catch this before deployment. When the team shares a Protobuf type such as `Money` with the billing team, each schema needs a stable reference to the exact version it uses.
 
-A team that moves producers from Kafka to Iggy also needs existing consumers to read new data. The gateway can translate the schema id at the boundary. Native clients need no separate registry service. Keeping the registry in Iggy also lets a partition check ids locally and lets Iggy protect the schemas needed for replay.
+A team moving producers to Iggy may still have Kafka consumers that use existing Avro or Protobuf deserializers. Those clients expect a schema id in the value prefix and use it to fetch the writer schema over HTTP. If the Kafka gateway restores the prefix and Iggy handles those lookups, the team can migrate producers and consumers separately.
+
+Native clients need no separate registry service. Keeping the registry in Iggy also lets a partition check ids locally and lets Iggy protect the schemas needed for replay.
 
 ## Guide-level explanation
 
