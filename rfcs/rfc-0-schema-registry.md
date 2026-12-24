@@ -14,11 +14,13 @@ Iggy is built for high-throughput messaging. A natural next step is an embedded 
 
 A primary goal is compatibility with the Confluent Schema Registry APIs and wire formats used by Kafka clients. Teams that rely on those interfaces could adopt Iggy gradually, keeping their existing Avro and Protobuf serializers and deserializers as they migrate.
 
+Embedding the registry lets Iggy check schema IDs locally and preserve the schemas needed for replay. Native clients can use their existing Iggy connection.
+
+### Examples in this document
+
 This RFC uses a typical order processing example throughout. An online store is moving its order stream from Kafka to Iggy. Its checkout service publishes an Avro `Order` record for each purchase. Its billing service reads those records and occasionally replays older orders to reconcile payments.
 
 Suppose checkout adds a required `currency` field without a default. The updated billing service can read today’s orders but fails when it replays yesterday’s. A backward compatibility check at registration catches the problem before either service deploys the change.
-
-Embedding the registry lets Iggy check schema IDs locally and preserve the schemas needed for replay. Native clients can use their existing Iggy connection.
 
 ## Guide-level explanation
 
