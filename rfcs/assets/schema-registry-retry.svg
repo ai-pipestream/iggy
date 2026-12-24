@@ -7,11 +7,11 @@
     .packet { opacity:0; fill:#b44509; stroke:white; stroke-width:2 }
     .reply { fill:#08665f }
     @media (prefers-reduced-motion: no-preference) {
-      .send { animation: across 7s ease-in-out infinite }
-      .lost { animation: drop 7s ease-in-out 1.15s infinite }
-      .change { animation: bind 7s ease-in-out 1.8s infinite }
-      .retry { animation: across 7s ease-in-out 2.6s infinite }
-      .reply { animation: back 7s ease-in-out 3.75s infinite }
+      .send { animation: across 7s ease-in-out 3 }
+      .lost { animation: drop 7s ease-in-out 1.15s 3 }
+      .change { animation: bind 7s ease-in-out 1.8s 3 }
+      .retry { animation: across 7s ease-in-out 2.6s 3 }
+      .reply { animation: back 7s ease-in-out 3.75s 3 }
     }
     @keyframes across {
       0%, 16%, 100% { opacity:0 }

@@ -9,9 +9,9 @@
     .subject { font: bold 19px monospace }
     .cursor { opacity: 0 }
     @media (prefers-reduced-motion: no-preference) {
-      .cursor { animation: read 7s ease-in-out infinite }
-      .old .schema { animation: first 7s ease-in-out infinite }
-      .new .schema { animation: second 7s ease-in-out infinite }
+      .cursor { animation: read 7s ease-in-out 3 }
+      .old .schema { animation: first 7s ease-in-out 3 }
+      .new .schema { animation: second 7s ease-in-out 3 }
     }
     @keyframes read {
       0%, 70%, 100% { opacity: 0 }

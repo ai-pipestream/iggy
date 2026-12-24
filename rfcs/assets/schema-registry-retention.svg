@@ -7,8 +7,8 @@
     .row { font-weight:bold; text-anchor:start }
     .cursor { opacity:0 }
     @media (prefers-reduced-motion: no-preference) {
-      .cursor { animation: time 7s linear infinite }
-      .check { animation: check 7s ease-in-out infinite }
+      .cursor { animation: time 7s linear 3 }
+      .check { animation: check 7s ease-in-out 3 }
     }
     @keyframes time {
       0%, 70%, 100% { opacity:0 }

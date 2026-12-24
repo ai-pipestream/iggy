@@ -8,8 +8,8 @@
     .kept { font-weight:bold; fill:#08665f }
     .token { opacity:0 }
     @media (prefers-reduced-motion: no-preference) {
-      .id { animation: convert 7s ease-in-out infinite }
-      .data { animation: copy 7s ease-in-out infinite }
+      .id { animation: convert 7s ease-in-out 3 }
+      .data { animation: copy 7s ease-in-out 3 }
     }
     @keyframes convert {
       0%, 70%, 100% { opacity:0; transform:translate(0,0) }

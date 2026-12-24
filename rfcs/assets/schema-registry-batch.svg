@@ -19,8 +19,8 @@
     .selected { stroke:#ae480c; stroke-width:3.5; marker-end:url(#active) }
     .moving { opacity:0; fill:#b44509; stroke:#fff; stroke-width:2 }
     @media (prefers-reduced-motion: no-preference) {
-      .example .moving { animation: batch 7s linear infinite }
-      .example #reject .box { animation: stop 7s ease-out infinite }
+      .example .moving { animation: batch 7s linear 3 }
+      .example #reject .box { animation: stop 7s ease-out 3 }
     }
     @keyframes batch {
       0%, 16%, 20%, 39%, 44%, 64% { opacity:0 }

@@ -8,10 +8,10 @@
     .value { font:bold 19px monospace; fill:#08665f }
     .packet { opacity:0; fill:#b44509; stroke:white; stroke-width:2 }
     @media (prefers-reduced-motion: no-preference) {
-      .first .packet { animation: read 7s ease-in-out infinite }
-      .second .packet { animation: read 7s ease-in-out 2.4s infinite }
-      .first .result { animation: resolve 7s ease-out infinite }
-      .second .result { animation: resolve 7s ease-out 2.4s infinite }
+      .first .packet { animation: read 7s ease-in-out 3 }
+      .second .packet { animation: read 7s ease-in-out 2.4s 3 }
+      .first .result { animation: resolve 7s ease-out 3 }
+      .second .result { animation: resolve 7s ease-out 2.4s 3 }
     }
     @keyframes read {
       0%, 10%, 14%, 25%, 100% { opacity:0 }

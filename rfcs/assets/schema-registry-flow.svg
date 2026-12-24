@@ -8,10 +8,10 @@
     .packet { font: bold 17px monospace; fill: #903306 }
     .signal { opacity: 0; fill: #08756b; stroke: white; stroke-width: 2 }
     @media (prefers-reduced-motion: no-preference) {
-      .register { animation: register 7s linear infinite }
-      .fetch { animation: fetch 7s linear infinite }
-      .send { animation: send 7s ease-in-out infinite }
-      .poll { animation: poll 7s ease-in-out infinite }
+      .register { animation: register 7s linear 3 }
+      .fetch { animation: fetch 7s linear 3 }
+      .send { animation: send 7s ease-in-out 3 }
+      .poll { animation: poll 7s ease-in-out 3 }
     }
     @keyframes register {
       0%, 13%, 70%, 100% { opacity: 0; transform: translate(0, 0) }
