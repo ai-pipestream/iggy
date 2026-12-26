@@ -38,16 +38,20 @@ Each subject has its own version history. If another team registers the `Order` 
 
 ### Schema registration and lookup
 
-For a new Kafka topic named `orders`, an administrator with `manage_streams` registers the first version under `orders-value`. The administrator sends `POST /schema-registry/subjects/orders-value/versions` with two fields in the JSON body. The `schema` field holds the Avro definition as a JSON string.
+Clients use the registry’s HTTP API to register a schema with `POST` and look it up by ID with `GET`.
+
+Before checkout starts publishing to the new Kafka topic `orders`, the team registers the first version of the Avro `Order` schema under `orders-value`. No topic is bound to this subject yet, so registration requires `manage_streams`.
+
+An administrator sends `POST /schema-registry/subjects/orders-value/versions`. The JSON request body specifies the schema type and includes the Avro definition as a JSON string.
 
 | Field | JSON value |
 | --- | --- |
 | `schemaType` | `"AVRO"` |
 | `schema` | `"{\"type\":\"record\",\"name\":\"Order\",\"fields\":[{\"name\":\"id\",\"type\":\"long\"}]}"` |
 
-In this example the response is `{"id":42}`. A consumer reading an order with that id fetches its writer schema with `GET /schema-registry/schemas/ids/42`, even after version 2 becomes the latest version under `orders-value`.
+The registry returns `{"id":42}`. The administrator then enables `message_schema_ids` and binds the topic by setting `schema_subject` to `orders-value`. Enabling schema IDs is permanent for this topic. Unbinding stops validation for new writes and leaves the IDs on retained messages intact.
 
-Before the first send, the administrator enables `message_schema_ids` and binds the topic by setting `schema_subject` to `orders-value`. Enabling ids is permanent for that topic. Unbinding stops validation for new writes and leaves the ids on retained messages intact.
+When billing first reads an order with schema ID `42`, it fetches the writer schema with `GET /schema-registry/schemas/ids/42`. That lookup still returns the original schema after the team registers version 2 of `orders-value`.
 
 Point Kafka clients at Iggy with `schema.registry.url=https://iggy.example.com/schema-registry`. Set `auto.register.schemas=false` on a producer with only `send_messages`. It looks up the registered schema and its imports. An authorized deployment process registers changes. The initial target covers Avro and Protobuf values. Keys pass through unchanged. JSON Schema is out of scope.
 
